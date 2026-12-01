@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from a2a.types import AgentCard, AgentInterface
-from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 from jsonschema import Draft202012Validator
 from pydantic import Field
 
@@ -22,6 +21,7 @@ from ai_dlc.application.agent_harness import (
 )
 from ai_dlc.application.agent_harness.models import ContractModel, DelegationTrackingError
 from ai_dlc.application.agent_registry import AgentRegistryReader
+from ai_dlc.application.agent_registry.readiness import ReadinessPolicy, eligibility_reasons
 from ai_dlc.application.authorization import (
     AuthorizationRequest,
     AuthorizationService,
@@ -66,10 +66,12 @@ class Orchestrator:
         transport_factory: Callable,
         *,
         timeout_seconds: float = 30,
+        readiness_policy=None,
         clock: Callable = lambda: datetime.now(UTC),
     ):
         if not 0 < timeout_seconds <= 3600:
             raise ValueError("timeout must be in (0, 3600]")
+        self.readiness_policy = readiness_policy or getattr(registry, "policy", ReadinessPolicy())
         self.registry = registry
         self.contexts = contexts
         self.authorization = authorization
@@ -165,6 +167,16 @@ class Orchestrator:
                 return failure("agent_not_found")
             if len(candidates) != 1:
                 return failure("ambiguous_agent")
+            if eligibility_reasons(
+                candidates[0],
+                now=self.clock(),
+                policy=self.readiness_policy,
+                required_capabilities=frozenset({request.capability.value}),
+                allowed_permissions=frozenset(
+                    p.value for p in context.authorization.tool_permissions
+                ),
+            ):
+                return failure("agent_not_found")
             manifest = candidates[0].manifest
             selected_agent = manifest.agent_id
             # Discovery metadata is not authority; independently enforce its requirements.
@@ -191,8 +203,8 @@ class Orchestrator:
                 supported_interfaces=[
                     AgentInterface(
                         url=manifest.a2a_endpoint,
-                        protocol_binding="JSONRPC",
-                        protocol_version=PROTOCOL_VERSION_CURRENT,
+                        protocol_binding=manifest.a2a_protocol_binding,
+                        protocol_version=manifest.a2a_protocol_version,
                     )
                 ],
                 default_input_modes=["application/json"],

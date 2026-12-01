@@ -1,6 +1,7 @@
 """Offline control-component authorization, registry dispatch and hosting contracts."""
 
 import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import httpx
@@ -71,6 +72,7 @@ def world(*, allowed=True, mode="ok"):
 def register(registry, agent_id="new-agent", permissions=frozenset()):
     registry.register(
         AgentManifest(
+            health={"status": "healthy", "checked_at": datetime.now(UTC)},
             agent_id=agent_id,
             name=agent_id,
             description="Investigates",

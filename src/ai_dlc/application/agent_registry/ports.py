@@ -3,6 +3,7 @@
 from typing import Protocol
 
 from .models import RegisteredAgent
+from .readiness import AgentReadiness
 
 
 class AgentRegistryRepository(Protocol):
@@ -14,6 +15,14 @@ class AgentRegistryRepository(Protocol):
 
 
 class AgentRegistryReader(Protocol):
+    def health(
+        self,
+        agent_id: str,
+        *,
+        allowed_permissions: frozenset[str] = frozenset(),
+        required_capabilities: frozenset[str] = frozenset(),
+    ) -> AgentReadiness | None: ...
+
     def get(self, agent_id: str) -> RegisteredAgent | None: ...
 
     def discover(
