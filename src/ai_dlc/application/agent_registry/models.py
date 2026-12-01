@@ -20,6 +20,13 @@ class AgentHealth(ContractModel):
     checked_at: datetime | None = None
     message: str | None = None
 
+    @field_validator("checked_at")
+    @classmethod
+    def aware(cls, value):
+        if value is not None and value.tzinfo is None:
+            raise ValueError("aware health timestamp required")
+        return value
+
 
 class AgentManifest(ContractModel):
     """Discovery metadata. Permission labels describe requested access; they grant none."""
@@ -29,6 +36,8 @@ class AgentManifest(ContractModel):
     name: str
     description: str
     agent_version: str
+    a2a_protocol_version: str = "1.0"
+    a2a_protocol_binding: str = "JSONRPC"
     a2a_endpoint: str
     capabilities: tuple[str, ...]
     input_schema: dict[str, JsonValue]

@@ -2,6 +2,7 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import httpx
@@ -62,6 +63,7 @@ def setup(tmp_path, *, allowed=True, limits=None):
     auth = AuthorizationService(memberships, roles, InMemoryAuthorizationAuditSink())
     registry.register(
         AgentManifest(
+            health={"status": "healthy", "checked_at": datetime.now(UTC)},
             agent_id="dynamic",
             name="dynamic",
             description="Capability agent",

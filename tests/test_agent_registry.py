@@ -13,6 +13,7 @@ NOW = datetime(2026, 11, 5, tzinfo=UTC)
 
 def manifest(agent_id="reviewer", **changes):
     values = dict(
+        health=AgentHealth(status="healthy", checked_at=NOW),
         agent_id=agent_id,
         name="Reviewer",
         description="Reviews documents",
