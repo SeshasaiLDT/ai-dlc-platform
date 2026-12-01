@@ -396,6 +396,8 @@ class RecoveryService:
         code = (
             result.error.code
             if result.error and result.error.code in _SAFE_CODES
+            else "remote_execution_failed"
+            if result.error
             else "invalid_output"
         )
         if code == "cancelled" and not record.cancel_requested and self.clock() >= attempt.deadline:
