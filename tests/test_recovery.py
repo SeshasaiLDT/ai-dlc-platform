@@ -528,9 +528,27 @@ def test_outer_asyncio_cancellation_leaves_recoverable_intent(tmp_path):
 
 def test_active_timeout_is_uncertain_without_remote_identity(tmp_path):
     f = fixture(tmp_path)
-    f.orchestrator.timeout = 0.01
+    # Expire the attempt while keeping the worker lease valid.
+    f.service.lease_seconds = 60
     f.modes.append("block")
-    result = resume(f, f.start())
+    record = f.start()
+
+    async def run():
+        worker = asyncio.create_task(f.service.resume(f.control(record), USER))
+        try:
+            # Establish that the send actually started before expiring the attempt.
+            # A tiny wall-clock timeout can instead expire during DB/auth setup.
+            await asyncio.wait_for(f.started.wait(), 5)
+            active = f.service.repository.get(record.execution_id)
+            assert active.steps[0].attempts[0].call_id
+            f.clock.advance(f.orchestrator.timeout + 1)
+            return await asyncio.wait_for(worker, 5)
+        finally:
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    result = asyncio.run(run())
     assert result.state == "uncertain"
     assert result.steps[0].result.error.code == "deadline_exceeded"
     assert result.steps[0].attempts[0].retry_eligible is False
