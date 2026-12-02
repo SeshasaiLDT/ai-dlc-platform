@@ -41,3 +41,51 @@ Rules enforced by the models themselves:
 Manifests are built from the same models (`capability_manifest`) and registered through the
 existing agent registry. The orchestrator finds a capability agent by capability name and holds no
 catalog of agents.
+
+## Bounded iteration (AIDLC-74)
+
+Every capability agent runs on one shared loop (`engine.py`): reason with the model, optionally
+read one governed tool, observe, repeat, then give a final output. `LoopGovernor` (`limits.py`)
+meters each loop in the real execution path:
+
+| Loop | Limit (trusted config) | When exhausted |
+| --- | --- | --- |
+| Reasoning steps (model calls) | `max_reasoning_steps` (1-50) | partial result, or failure when nothing useful was gathered |
+| Tool calls | `max_tool_calls` (0-100) | the extra call is **not** executed |
+| Output repair (malformed JSON, forged citations, schema violations) | `max_repair_attempts` (0-3) | partial or failure |
+| Review rounds (verification feedback to implementation) | `max_review_rounds` (0-10), capped by the Initiative Profile's `review.maximum_review_attempts` | `iteration_limit_exhausted` |
+| Repeated identical call | `max_repeated_calls` (0-3) | the repeat is answered from the recorded result once, then the run stops |
+| Deadline / cancellation | the trusted `AgentContext` | `timed_out` / `cancelled`, checked before every model call, tool call and repair |
+
+Limits come from trusted per-initiative settings (`settings.py`). A request may carry `limits`
+but can only **lower** them: a larger value is rejected with `limit_override_rejected`, never
+clamped silently. Every limit has a hard ceiling that configuration itself cannot exceed.
+
+Outcomes when a limit is reached:
+
+- evidence was gathered: `SUCCEEDED` with `outcome: "partial"`, a `partial_reason`, the evidence
+  ledger, source statuses and `iterations.exhausted`; unfinished sections are empty, never invented;
+- nothing was gathered: `FAILED` with `iteration_limit_exhausted` and the limit that stopped it;
+- deadline or cancellation: `TIMED_OUT` / `CANCELLED`; the partial evidence is preserved in
+  `error.details` because those statuses cannot carry an output.
+
+Self-referential and recursive loops are prevented structurally. Capability agents have no
+delegation port, so they cannot call themselves or each other; a request cannot name an agent
+(unknown fields are rejected); the only way to continue a run is the metered loop, which is finite
+by construction; and a repeated request ends the run early rather than burning every step. The
+loop does not expand an orchestration plan or implement its own recovery: durable retries stay
+with the existing recovery service.
+
+### Evidence is runtime-owned
+
+The model never authors the evidence ledger, source statuses, iteration counts, lineage or
+outcome. A tool result becomes an `ev-N` ledger entry with a SHA-256 of the observed content. A
+final answer citing an ID that was not observed is rejected and repaired within the repair limit.
+Denied, unavailable and unconfigured sources are reported as such and surfaced as uncertainties.
+Telemetry carries event names and counts only. Prompts, tool arguments and tool output stay out.
+
+### Production versus non-production
+
+`environment_class` is deployment configuration. Production defaults to no source excerpts in the
+result (`excerpts: none`) and the prompt tells the model the systems are live; non-production keeps
+bounded excerpts. Neither is a request field and neither is POS logic.
