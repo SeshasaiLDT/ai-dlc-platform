@@ -137,3 +137,8 @@ defines the workspace, session, task, plan, execution, artifact and audit
 entities, their access patterns, and the single DynamoDB table
 ([generated definition](infrastructure/dynamodb/README.md)) that stores them.
 Every key is initiative scoped.
+
+[Workspace persistence service](docs/architecture/workspace-persistence.md)
+defines the authorized workspace, session and task-history operations, their
+conditional-write and pagination rules, and the DynamoDB adapter with an
+injected client.

@@ -16,6 +16,8 @@ from ai_dlc.application.workflow.executor import ExecutePlanRequest, WorkflowExe
 from ai_dlc.application.workflow.recovery import RecoveryService
 from ai_dlc.application.workflow.recovery_models import ExecutionRequest, StartExecution
 
+from .operations import OPERATIONS, dispatch
+
 
 class PlanInvocation(ContractModel):
     operation: Literal["plan"]
@@ -44,6 +46,8 @@ class Dependencies:
     planning: PlanningService | None = None
     executor: WorkflowExecutor | None = None
     recovery: RecoveryService | None = None
+    # Epic AIDLC-8 operational services; each absent service answers 503 for its operations.
+    workspaces: object | None = None
 
 
 class RuntimeApp:
@@ -82,7 +86,9 @@ class RuntimeApp:
                     if len(data) > 1_048_576:
                         raise ValueError("payload too large")
                     payload = json.loads(bytes(data))
-                    if isinstance(payload, dict) and payload.get("operation") == "plan":
+                    if isinstance(payload, dict) and payload.get("operation") in OPERATIONS:
+                        request = payload
+                    elif isinstance(payload, dict) and payload.get("operation") == "plan":
                         request = PlanInvocation.model_validate(payload)
                     elif isinstance(payload, dict) and payload.get("operation") == "execute_plan":
                         request = ExecuteInvocation.model_validate(payload)
@@ -101,7 +107,11 @@ class RuntimeApp:
                 except (ValidationError, ValueError):
                     status, body = 400, {"error": "invalid_request"}
                 else:
-                    if isinstance(request, (ExecuteInvocation, StartInvocation, ControlInvocation)):
+                    if isinstance(request, dict):
+                        status, body = await dispatch(self.dependencies, request, principal)
+                    elif isinstance(
+                        request, (ExecuteInvocation, StartInvocation, ControlInvocation)
+                    ):
                         recovery = self.dependencies.recovery
                         if recovery is None:
                             status, body = 503, {"error": "recovery_not_configured"}
