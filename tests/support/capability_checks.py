@@ -112,3 +112,74 @@ def uploaded_subject(validation, **snapshot) -> ArtifactSnapshot:
         store_id="artifact-store",
     )
     return ArtifactSnapshot(**(fields | snapshot))
+
+
+def publish_trusted_implementation(
+    world, output, execution_id, *, store_id="deliverables", initiative=None
+):
+    """Publish an implementation result as a succeeded step's output through the real service.
+
+    Only the execution-status edge is a double; publishing and reading are the real services.
+    """
+    from types import SimpleNamespace
+
+    from ai_dlc.application.artifacts.service import ArtifactService, PublishStepOutput
+    from ai_dlc.application.workspace.service import CreateTask
+    from ai_dlc.domain.identity import Capability
+    from support.operational import OWNER
+
+    where = world.workspace(**({"initiative": initiative} if initiative else {}))
+    task = world.workspaces.create_task(
+        CreateTask(
+            initiative_id=where["initiative_id"],
+            workspace_id=where["workspace_id"],
+            title="Implement",
+        ),
+        OWNER,
+    )
+    repository = world.workspaces.repository
+    stored = repository.get_task(where["initiative_id"], where["workspace_id"], task.task_id)
+    repository.update_task(
+        stored.model_copy(
+            update={
+                "plan_id": "plan-1",
+                "plan_initiative_revision": 1,
+                "execution_id": execution_id,
+                "execution_initiative_revision": 1,
+            }
+        ),
+        expected_revision=stored.revision,
+    )
+    step = SimpleNamespace(
+        step_id="implement",
+        state="succeeded",
+        result=SimpleNamespace(
+            output=output,
+            agent_id="implementation-agent",
+            capability=Capability.IMPLEMENTATION,
+            remote_task_id=None,
+            evidence_metadata=None,
+        ),
+        attempts=[SimpleNamespace(outcome="succeeded", number=1, agent_id="implementation-agent")],
+    )
+    execution = SimpleNamespace(execution_id=execution_id, trace_id="trace-1", steps=[step])
+    service = ArtifactService(
+        world.workspaces,
+        world.artifacts.repository,
+        world.artifacts.bodies,
+        world.bindings,
+        recovery=SimpleNamespace(status=lambda request, principal: execution),
+        clock=world.clock,
+    )
+    world.artifacts = service
+    return service.publish_step_output(
+        PublishStepOutput(
+            **where,
+            task_id=task.task_id,
+            step_id="implement",
+            kind="implementation_result",
+            title="Implementation result",
+            store_id=store_id,
+        ),
+        OWNER,
+    ).artifact

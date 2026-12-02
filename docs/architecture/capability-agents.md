@@ -57,6 +57,29 @@ meters each loop in the real execution path:
 | Repeated identical call | `max_repeated_calls` (0-3) | the repeat is answered from the recorded result once, then the run stops |
 | Deadline / cancellation | the trusted `AgentContext` | `timed_out` / `cancelled`, checked before every model call, tool call and repair |
 
+### Runtime I/O around the loop is governed too
+
+Preparation and conclusion perform real I/O (reading a design or subject artifact, the final workspace
+diff, generator provenance, check records, the review record). `governed_io.py` (`GovernedIO`) puts
+all of it behind the same admission as a model-requested tool call:
+
+- **Tools** (for example `workspace_diff`) must be in the trusted `allowed_tools` list; a policy that
+  excludes one means it is never requested. **Trusted ports** (artifact reader, record stores) are
+  runtime-owned and not tools, but are metered, deadline-aware and finite like tools.
+- **Budget.** Every such operation counts in `iterations.tool_calls`; the totals are read from the
+  governor *after* conclusion. An agent declares what it must do (`reserved_io`: Implementation 2
+  + artifact reads, Verification 6) and a run whose `max_tool_calls` cannot cover it is refused with
+  `tool_budget_insufficient` **before** any write; the model loop is held back from that reserved
+  share, so mandatory evidence collection can never be starved or silently exceeded.
+- **Deadline and cancellation** are checked before starting and while waiting (through the resilient
+  executor). Each wait is finite (`io_timeout_seconds`, default 30s). `asyncio` cancellation
+  propagates. Limit: work already running in a worker thread or an external service cannot be forced
+  to stop — the await is abandoned and that operation may still finish.
+- **No false completion.** If the final diff cannot be read (not allowed, budget, timeout, failure),
+  Implementation returns `outcome: partial`, `workspace_state: unverified`, no claimed changes.
+- A successful `workspace_apply_patch` / `workspace_commit` clears duplicate-call memory, so a build
+  or test can be re-run on the new content instead of being answered from a stale earlier result.
+
 Limits come from trusted per-initiative settings (`settings.py`). A request may carry `limits`
 but can only **lower** them: a larger value is rejected with `limit_override_rejected`, never
 clamped silently. Every limit has a hard ceiling that configuration itself cannot exceed.
@@ -161,7 +184,17 @@ tests, complexity and risks in a real isolated task workspace.
   never replayed automatically. No remote write, push or pull-request tool is in the agent's catalog;
   `workspace_commit` (local commit) is offered only when the request asks for it and policy allows.
 - **Runtime-owned facts.** After the loop the runtime reads the diff back with `workspace_diff`
-  (SHA-256, size, changed files, truncation) and reports each build/test result from the tool output.
+  (SHA-256, size, changed files, untracked files, truncation) through the governed path above and
+  reports each build/test result from the tool output.
+- **Checks are bound to content.** The workspace executor computes a bounded, path-free
+  `content_identity` (SHA-256 over HEAD, the index, the working-tree diff and every untracked file;
+  ignored files excluded; anything it cannot cover completely fails closed). Each build/test reports
+  the identity before and after it ran, plus its build profile. A `ValidationRun` carries its
+  repository, profile, identity and `applies_to_final`, true only when it was recorded, did not
+  itself change the content (`mutated_content`), used the expected profile and ran on exactly the
+  final content. Earlier runs stay as history with `applies_to_final: false`; after patch B only a
+  rerun validates B. Without a configured `CheckRecordStore` (or if it fails) results are reported
+  with `verified: false` and an uncertainty.
   Files the model describes but the diff does not show are dropped and reported as an uncertainty. A
   completed result with nothing applied is downgraded to `insufficient_evidence`.
 - **Write status.** `applied_local`, `denied`, `approval_required` (the write was refused while the
@@ -203,13 +236,91 @@ approves, merges or deploys.
   finding, all checks passed, the subject is unchanged and the reviewer is independent. Otherwise
   `inconclusive`. A model that states a verdict has its output rejected. Criteria the review did
   not address are `not_evaluable`.
-- **Checks are recorded facts.** For an `implementation_result` subject, checks are derived from the
-  validation recorded inside the subject. They are never model claims, and a subject with no recorded
-  validation cannot pass.
+- **Checks come only from trusted platform records.** The body of an `implementation_result` is what
+  an implementation *reported*; a digest-valid artifact, or even a verified producer, shows who made
+  it, not that anything ran. A reported run counts only when (1) the artifact was published as the
+  output of a succeeded `implementation` step (verified producer, capability and execution lineage,
+  from `publish_step_output`, never from a user upload or `reported_agent_id`), (2) a `CheckRecord`
+  the runtime wrote (`checks.py`) exists for the same initiative, execution, repository, profile and
+  kind, (3) its recorded outcome agrees with the reported status and exit code, (4) the command did
+  not mutate content, and (5) the record's `content_after` equals the content identity the artifact
+  reports as final. Anything else is reported as `not_run` ("unverified: ...") and prevents a pass;
+  contradictory or malformed records never pass, a store failure yields `inconclusive`, and a failed
+  trusted check still yields `fail`. The verdict stays advisory and is not an approval.
 - **Optional recording.** `ReviewServiceRecorder` records the outcome through the existing
   `IndependentReviewService`, which re-validates provenance, independence, evidence and attempt
   limits. The deployment supplies the trusted evidence records; a rejected record leaves
   `review_record_id` empty.
+
+## Trusted check records
+
+`CheckRecord` (`schema_version 1.0.0`, strict, write-once, initiative-scoped) holds initiative,
+execution, task, repository, build profile, kind, exit code, success (must equal `exit_code == 0`),
+and the content identity before/after. `record_id` is deterministic over those fields, so recording
+the same observation twice is one record and a different record under the same id is a conflict.
+Records are written only by `ImplementationAgent` from the governed workspace's own result, under
+the execution identity resolved at the receiving boundary. They are not artifacts, so no caller can
+upload one. `InMemoryCheckRecordStore` is process-local (tests and local runs only);
+`DynamoDbCheckRecordStore` stores them in the existing single operational table
+(`INIT#<id>#CHECK#<record_id>`, conditional put). Existing immutable artifacts and accepted plans are
+unaffected: an older `implementation_result` without record ids is simply unverified (`inconclusive`),
+and the evaluation dataset moved to 1.1.0 to add the fabricated-upload case.
+
+## Hosting and composition
+
+One process hosts one capability. `ai_dlc.composition.capability_agents` assembles it; the ASGI
+receiving boundary is `adapters/capability_agents/host.py` (`GET /ping`, `POST /a2a` JSON-RPC
+`SendMessage`/`CancelTask`, terminal responses only: no streaming or push, like the harness adapter).
+
+Request path: bearer credential -> `AuthenticationService` (receiving boundary) -> principal in the
+SDK server call-context state only -> `CapabilityTrustResolver.preflight` rejects (401/403/400)
+**before** any task starts -> `A2AServerAdapter` -> `CapabilityAgent.execute` with a per-invocation
+`Bound` (governed gateway, knowledge, local workspace, `GovernedModelProvider`, artifact reader,
+check records). The claimed initiative is only a *selection* validated against membership and role
+capability; the execution must be one the platform knows; serialized permissions/roles/principals in
+metadata or input are ignored (`tests/test_capability_hosting.py`). A caller deadline can only shorten
+`max_invocation_seconds`. Reviewer independence and the review ceiling come from the Initiative
+Profile review policy, not the request.
+
+Run it:
+
+```bash
+export AIDLC_CAPABILITY_CAPABILITY=verification          # one of the five capabilities
+export AIDLC_CAPABILITY_PUBLIC_URL=https://agents.example.org/verification/a2a
+export AIDLC_CAPABILITY_RESOURCE_ENVIRONMENT=runtime     # the environment your bindings use
+export AIDLC_CAPABILITY_DEPENDENCIES=my_company.wiring:build_dependencies
+pip install '.[runtime]' && python -m ai_dlc.composition.capability_agents
+```
+
+Configuration is strict: every `AIDLC_CAPABILITY_*` variable must be known (`BIND_HOST`,
+`BIND_PORT`, `AGENT_VERSION`, `MAX_INVOCATION_SECONDS`, `IO_TIMEOUT_SECONDS`, `MAX_CONTEXT_TOKENS`,
+`RESERVED_OUTPUT_TOKENS`, `REQUIRE_KNOWN_EXECUTION`), invalid values exit with code 2, and values are
+never echoed. `host.register(registry)` publishes the manifest (`catalog.capability_manifest`) through
+the existing registry; the orchestrator discovers it by capability with no orchestrator change, and
+the Agent Card is built exactly as the orchestrator builds it from that manifest.
+
+**What the operator must supply** (`CapabilityHostDependencies`; this repo creates none of it, and no
+team, repository or resource name is hardcoded):
+
+| Dependency | Needed by |
+| --- | --- |
+| `AuthenticationService` over the real identity provider validation (JWT/OIDC) | all |
+| `GatewayContextResolver` (initiative registry, memberships, role policy granting the capability) | all |
+| Per-initiative capability settings (`CapabilitySettingsProvider`) | all |
+| Governed enterprise gateway runtime (policy, Resource Bindings, Jira/Git/ServiceNow connectors and credentials) | all |
+| `GovernedModelClient` + model registry reader, with the real model provider/credentials and shared governance ledger | all |
+| Shared durable idempotency store for the resilient executor | all |
+| Knowledge service over the real vector store | read capabilities |
+| `ExecutionDirectory` (`WorkspaceExecutionDirectory` over the workspace repository) | when `REQUIRE_KNOWN_EXECUTION` (default) |
+| Local workspace handler (policy, bindings, git mirror source, build tooling, writable temp space) | Implementation |
+| Durable `CheckRecordStore` (`DynamoDbCheckRecordStore` over the operational table) | Implementation, Verification |
+| `ArtifactService` (DynamoDB metadata, S3 bodies) | Implementation (designs), Verification |
+| `GeneratorProvenanceSource` (trusted record of which deployment generated the subject) | Verification |
+| `ReviewRecorder` (`ReviewServiceRecorder` over a durable review store; none exists in this repo) | optional |
+| `ApprovalLookup` for human write approvals (default: none, so gated writes report `approval_required`) | optional |
+| `TelemetryProvider` (for example `Fanout(MetricsTelemetry, TracingTelemetry)` with durable sinks) | recommended |
+| A2A `TaskStore` (default in-memory, which is not shared) | multi-instance |
+| TLS termination, ingress, worker/compute, networking, IAM, secrets, scaling | all |
 
 ## Evaluation datasets (AIDLC-73)
 
@@ -272,16 +383,30 @@ PYTHONPATH=src python -m ai_dlc.evaluation             # offline evaluation data
 | AIDLC-68 Investigation | `investigation.py`, `knowledge/harness.py`, `tests/test_investigation_agent.py` |
 | AIDLC-69 Change Impact | `change_impact.py`, `tests/test_change_impact_agent.py` |
 | AIDLC-70 Code Analysis | `code_analysis.py`, `local_workspace/harness.py`, `tests/test_code_analysis_agent.py` |
-| AIDLC-71 Implementation | `implementation.py`, `artifacts.py`, `tests/test_implementation_agent.py` |
-| AIDLC-72 Verification | `verification.py`, `model_governance/harness.py`, `review_recording.py`, `tests/test_verification_agent.py` |
+| AIDLC-71 Implementation | `implementation.py`, `artifacts.py`, `governed_io.py`, `tests/test_implementation_agent.py`, `tests/test_capability_conclusion_io.py`, `tests/test_capability_check_binding.py` |
+| AIDLC-72 Verification | `verification.py`, `checks.py`, `model_governance/harness.py`, `review_recording.py`, `tests/test_verification_agent.py`, `tests/test_check_records.py` |
+| Hosting / composition | `composition/capability_agents.py`, `adapters/capability_agents/`, `tests/test_capability_hosting.py` |
 | AIDLC-73 evaluation | `src/ai_dlc/evaluation/`, `tests/test_capability_evaluation.py` |
 | AIDLC-75 end-to-end | `tests/test_capability_agents_e2e.py` |
 
 ## Limitations
 
-* No agent hosting entry point or deployment infrastructure is shipped. A host constructs
-  `AgentServices` (a `bind` per trusted `AgentContext`) and wraps the agent in the existing
-  `A2AServerAdapter`. No live AWS or model call was made by any test.
+* A runnable hosting entry point and composition ship (see Hosting and composition), but **no
+  deployment infrastructure** (compute, ingress, IAM, secrets, AgentCore provisioning) and no
+  production wiring of the real AWS/model/connector clients; operators supply those. No live AWS or
+  model call was made by any test.
+* The local workspace is keyed by the A2A task id the SDK assigns, so it lasts for one invocation; a
+  retried or later invocation gets a fresh workspace. Continuing a change across invocations needs a
+  deployment-supplied workspace handler that maps the platform task to a durable workspace.
+* Platform audit for hosted runs comes from the governed services (tool policy, workspace, model
+  governance, artifacts) and telemetry; the host adds no separate audit trail of its own.
+* Generator provenance for Verification is not derivable from step-output artifacts (the model is
+  "unavailable" there), so the operator's `GeneratorProvenanceSource` is required for independence.
+* A check record proves the platform ran a command on specific content under an execution; it does
+  not prove the command is a good test. Content identity covers HEAD, index, working tree and
+  untracked files up to bounds (2000 untracked files, 4 MiB each, 8 MiB diff); beyond them identity
+  fails closed and results stay unverified. Ignored files are not part of the identity.
+* `GovernedIO` cannot force-stop work already running in a thread or external service (see above).
 * Offline model and tool doubles prove contract handling, not live model quality or live provider behaviour.
 * The end-to-end tests do not wire the real enterprise gateway into the orchestrated flow. Gateway and
   knowledge tool paths are exercised in the Investigation, Change Impact and Code Analysis tests.
