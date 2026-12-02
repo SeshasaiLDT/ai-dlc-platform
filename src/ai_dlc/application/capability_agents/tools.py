@@ -165,3 +165,41 @@ READ_ONLY_WORKSPACE = (
     "workspace_status",
     "workspace_diff",
 )
+
+
+class ReadOnlyToolProvider:
+    """Offers and executes only an allow-list of an inner provider's tools.
+
+    This is the trusted execution boundary for read-only capabilities: whatever a model asks for or
+    an agent's own list says, a write, build, test or cleanup tool is neither discoverable nor
+    callable through this provider. The inner provider keeps authorization, tool policy, repository
+    scopes, resource bindings, limits, cancellation and audit.
+    """
+
+    def __init__(self, inner, allowed: tuple[str, ...]) -> None:
+        self._inner, self._allowed = inner, frozenset(allowed)
+
+    async def list_tools(self, *, context):
+        return tuple(
+            tool for tool in await self._inner.list_tools(context=context)
+            if tool.get("name") in self._allowed
+        )  # fmt: skip
+
+    async def invoke_tool(self, name, request, *, context):
+        if name not in self._allowed:
+            from ai_dlc.application.agent_harness import (
+                ExecutionError,
+                ExecutionResult,
+                ExecutionStatus,
+            )
+
+            return ExecutionResult(
+                status=ExecutionStatus.FAILED,
+                request_id=context.request_id,
+                correlation_id=context.correlation_id,
+                trace_id=context.trace_id,
+                error=ExecutionError(
+                    code="tool_not_found", message="Tool unavailable", retryable=False
+                ),
+            )
+        return await self._inner.invoke_tool(name, request, context=context)

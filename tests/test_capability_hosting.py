@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import subprocess
 
+import pytest
 from support.capability_checks import IDENTITY, make_record
 from support.capability_host import (
     INITIATIVE,
@@ -20,6 +22,7 @@ from ai_dlc.application.capability_agents.contracts import (
     VerificationOutput,
 )
 from ai_dlc.application.review import ModelProvenance
+from ai_dlc.composition.capability_agents import HostConfigError
 from ai_dlc.domain.identity import Capability
 
 
@@ -240,7 +243,9 @@ PATCH = (
 )
 
 
-def implementation_world(tmp_path, *, gated=False):
+def implementation_world(
+    tmp_path, *, gated=False, capability=Capability.IMPLEMENTATION, scripts=None, **build
+):
     from support.capability_workspace import WorkspaceRuntime
     from test_local_workspace import USER as LOCAL_USER
     from test_local_workspace import make_profile
@@ -269,13 +274,17 @@ def implementation_world(tmp_path, *, gated=False):
         for op in POLICY_OPERATIONS.values()
     )
     workspace = WorkspaceRuntime(tmp_path, profiles=(profile,), policies=policies)
-    scripts = [
-        tool_json("workspace_prepare", repository_id="repo-a"),
-        tool_json("workspace_apply_patch", repository_id="repo-a", patch=PATCH),
-        tool_json("workspace_build", repository_id="repo-a", build_profile_id="build-one"),
-        final_json(changes=[{"path": "src/orders/pricing.py", "summary": "round totals"}]),
-    ]
-    world = HostWorld(Capability.IMPLEMENTATION, scripts)
+    scripts = (
+        scripts
+        if scripts is not None
+        else [
+            tool_json("workspace_prepare", repository_id="repo-a"),
+            tool_json("workspace_apply_patch", repository_id="repo-a", patch=PATCH),
+            tool_json("workspace_build", repository_id="repo-a", build_profile_id="build-one"),
+            final_json(changes=[{"path": "src/orders/pricing.py", "summary": "round totals"}]),
+        ]
+    )
+    world = HostWorld(capability, scripts)
     initiatives = InitiativeRegistry(InMemoryInitiativeRepository(), InMemoryRegistryEventSink())
     initiatives.create(profile)
     roles = RolePolicy(
@@ -294,6 +303,7 @@ def implementation_world(tmp_path, *, gated=False):
         authentication=AuthenticationService(world.provider_claims),
         contexts=GatewayContextResolver(initiatives, workspace.world.memberships, roles),
         workspace_handler=workspace.world.handler,
+        **build,
     )
     return world, workspace
 
@@ -485,3 +495,116 @@ def test_the_reviewer_is_the_policys_choice_and_never_the_generator():
     world.build()
     asyncio.run(world.post(world.request(verification_input(published.artifact_id))))
     assert all(deployment != "gen-a" for _, deployment in world.provider.seen_roles)
+
+
+# -- Code Analysis through the host: the real governed workspace, read-only ----------------------
+
+
+def analysis_scripts():
+    from support.capability_runtime import tool_step  # noqa: F401  (documents the shared shape)
+
+    return [
+        tool_json("workspace_prepare", repository_id="repo-a"),
+        tool_json("workspace_list_files", repository_id="repo-a", prefix="src"),
+        tool_json("workspace_read_file", repository_id="repo-a", path="src/orders/pricing.py"),
+        # Not read-only, and a repository outside the initiative's scope: both must be refused.
+        tool_json("workspace_apply_patch", repository_id="repo-a", patch=PATCH),
+        tool_json("workspace_build", repository_id="repo-a", build_profile_id="build-one"),
+        tool_json("workspace_prepare", repository_id="repo-b"),
+        final_json(
+            affected_files=[
+                {
+                    "path": "src/orders/pricing.py",
+                    "repository_id": "repo-a",
+                    "reason": "defines total()",
+                    "evidence_ids": ["ev-3"],
+                }
+            ]
+        ),
+    ]
+
+
+def test_code_analysis_uses_the_real_read_only_workspace_through_the_host(tmp_path):
+    from ai_dlc.application.capability_agents.contracts import CodeAnalysisOutput
+
+    world, workspace = implementation_world(
+        tmp_path, capability=Capability.CODE_ANALYSIS, scripts=analysis_scripts()
+    )
+    head = workspace.source_head()
+    state, result = world.result(
+        asyncio.run(world.post(world.request({"objective": "what does pricing touch"})))
+    )
+    assert state == "TASK_STATE_COMPLETED", result
+    body = CodeAnalysisOutput.model_validate(result["output"])
+    assert body.outcome == "completed" and body.read_only is True
+    # Grounded in the file the runtime actually read through the governed workspace.
+    assert [f.path for f in body.affected_files] == ["src/orders/pricing.py"]
+    assert {e.source_type for e in body.evidence} == {"workspace"}
+    assert "return sum(line.price" in workspace_file(tmp_path).read_text()
+    # The required read tools were discovered; no write, build or cleanup tool was offered.
+    prompt = world.script.calls[0][1]
+    for tool in ("workspace_prepare", "workspace_list_files", "workspace_read_file"):
+        assert tool in prompt
+    for tool in ("workspace_apply_patch", "workspace_build", "workspace_commit"):
+        assert tool not in prompt
+    # Nothing changed, in the task workspace or in the source repository.
+    assert "round(" not in workspace_file(tmp_path).read_text()
+    assert workspace.source_head() == head
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=workspace_file(tmp_path).parents[2],
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert status.strip() == ""
+    assert not world.checks.records  # nothing ran, nothing recorded
+
+
+def test_code_analysis_read_only_boundary_rejects_write_calls_directly():
+    from ai_dlc.application.agent_harness import ExecutionResult, ExecutionStatus, Invocation
+    from ai_dlc.application.capability_agents.tools import READ_ONLY_WORKSPACE, ReadOnlyToolProvider
+
+    class Inner:
+        def __init__(self):
+            self.called = []
+
+        async def list_tools(self, *, context):
+            return tuple({"name": n} for n in (*READ_ONLY_WORKSPACE, "workspace_apply_patch"))
+
+        async def invoke_tool(self, name, request, *, context):
+            self.called.append(name)
+            return ExecutionResult(
+                status=ExecutionStatus.SUCCEEDED,
+                request_id="r",
+                correlation_id="c",
+                trace_id="t",
+                output={},
+            )
+
+    class Ctx:
+        request_id, correlation_id, trace_id = "r", "c", "t"
+
+    inner = Inner()
+    provider = ReadOnlyToolProvider(inner, READ_ONLY_WORKSPACE)
+
+    async def scenario():
+        names = {t["name"] for t in await provider.list_tools(context=Ctx())}
+        denied = await provider.invoke_tool(
+            "workspace_apply_patch", Invocation(input={}), context=Ctx()
+        )
+        allowed = await provider.invoke_tool(
+            "workspace_read_file", Invocation(input={}), context=Ctx()
+        )
+        return names, denied, allowed
+
+    names, denied, allowed = asyncio.run(scenario())
+    assert names == set(READ_ONLY_WORKSPACE)
+    assert denied.status is ExecutionStatus.FAILED and denied.error.code == "tool_not_found"
+    assert allowed.status is ExecutionStatus.SUCCEEDED
+    assert inner.called == ["workspace_read_file"]  # the write never reached the provider
+
+
+def test_hosted_code_analysis_requires_its_workspace_at_startup():
+    world = HostWorld(Capability.CODE_ANALYSIS, [])
+    with pytest.raises(HostConfigError, match="workspace_handler"):
+        world.build()

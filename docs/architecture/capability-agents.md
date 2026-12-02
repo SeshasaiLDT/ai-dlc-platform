@@ -282,6 +282,32 @@ metadata or input are ignored (`tests/test_capability_hosting.py`). A caller dea
 `max_invocation_seconds`. Reviewer independence and the review ceiling come from the Initiative
 Profile review policy, not the request.
 
+### Task ownership and cancellation
+
+The SDK scopes stored tasks by ``ServerCallContext.user.user_name``. The host sets that user to
+``PrincipalUser``, whose name is a JSON array ``[provider, subject_id]`` of the *authenticated*
+principal, so the same subject asserted by two identity providers is two owners and no delimiter in
+either part can forge another. ``OwnedTaskStore`` wraps whichever ``TaskStore`` the operator injects
+(use a shared one in production) and stamps each task with its owner and initiative in the task's own
+metadata, so ownership survives service instances. A read, write or delete by anyone else behaves as
+if the task did not exist.
+
+`CancelTask` is authenticated like `SendMessage`, then: the task is loaded **by the caller's owner
+scope** (the id in the payload is only a lookup key); the initiative comes from the persisted stamp,
+not the payload; current membership and capability are re-checked; only then does the SDK handler
+run. A missing task, another owner's task, a different identity provider, an ended membership and a
+task in an initiative the caller is not in all answer the same 404 `task_not_found`, and none of them
+changes state or signals the running work. An already finished or cancelled task answers 409
+`task_not_cancelable` and is unchanged. `HostedA2AExecutor` makes cancellation possible: it persists
+the task as `working` before any work starts (the shared adapter only reports a terminal task, which
+leaves nothing to cancel) and delivers the result as artifact and status updates; the cancellation
+`RequestContext` has no `SendMessage` envelope, so the trusted context is rebuilt from the persisted
+task and the already-verified initiative. Authorized cancellation of local work raises
+`asyncio.CancelledError` in the running invocation. Through a different host instance sharing task
+storage it updates the stored task, but that instance holds no handle on work running elsewhere, so
+**requesting cancellation is not proof that the other instance stopped or that external side effects
+stopped.**
+
 Run it:
 
 ```bash
@@ -312,14 +338,14 @@ team, repository or resource name is hardcoded):
 | Shared durable idempotency store for the resilient executor | all |
 | Knowledge service over the real vector store | read capabilities |
 | `ExecutionDirectory` (`WorkspaceExecutionDirectory` over the workspace repository) | when `REQUIRE_KNOWN_EXECUTION` (default) |
-| Local workspace handler (policy, bindings, git mirror source, build tooling, writable temp space) | Implementation |
+| Local workspace handler (policy, bindings, git mirror source, writable temp space; plus build tooling for Implementation) | Implementation, Code Analysis |
 | Durable `CheckRecordStore` (`DynamoDbCheckRecordStore` over the operational table) | Implementation, Verification |
 | `ArtifactService` (DynamoDB metadata, S3 bodies) | Implementation (designs), Verification |
 | `GeneratorProvenanceSource` (trusted record of which deployment generated the subject) | Verification |
 | `ReviewRecorder` (`ReviewServiceRecorder` over a durable review store; none exists in this repo) | optional |
 | `ApprovalLookup` for human write approvals (default: none, so gated writes report `approval_required`) | optional |
 | `TelemetryProvider` (for example `Fanout(MetricsTelemetry, TracingTelemetry)` with durable sinks) | recommended |
-| A2A `TaskStore` (default in-memory, which is not shared) | multi-instance |
+| A2A `TaskStore` shared by every instance (default in-memory, which is not shared; ownership stamps live in the stored task) | multi-instance |
 | TLS termination, ingress, worker/compute, networking, IAM, secrets, scaling | all |
 
 ## Evaluation datasets (AIDLC-73)
@@ -406,6 +432,13 @@ PYTHONPATH=src python -m ai_dlc.evaluation             # offline evaluation data
   not prove the command is a good test. Content identity covers HEAD, index, working tree and
   untracked files up to bounds (2000 untracked files, 4 MiB each, 8 MiB diff); beyond them identity
   fails closed and results stay unverified. Ignored files are not part of the identity.
+* Hosted Code Analysis gets the real governed local workspace but only through
+  `ReadOnlyToolProvider`: prepare, list, read, status and diff are discoverable and callable; patch,
+  build, test, checkout, commit and cleanup are neither, whatever the model or agent list asks for.
+  Authorization, repository scopes, bindings and tool policy stay in the inner provider. It needs
+  `workspace_handler` at startup.
+* Task listing, streaming and push are not exposed by the host; cancellation across instances only
+  updates shared state (see Task ownership and cancellation).
 * `GovernedIO` cannot force-stop work already running in a thread or external service (see above).
 * Offline model and tool doubles prove contract handling, not live model quality or live provider behaviour.
 * The end-to-end tests do not wire the real enterprise gateway into the orchestrated flow. Gateway and

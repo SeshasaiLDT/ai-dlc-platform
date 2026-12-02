@@ -17,11 +17,15 @@ from typing import Any
 
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.types import CancelTaskRequest, SendMessageRequest
+from a2a.server.tasks import TaskStore
+from a2a.types import CancelTaskRequest, SendMessageRequest, Task
+from a2a.utils.errors import TaskNotCancelableError, TaskNotFoundError
 from google.protobuf import json_format
 
 from ai_dlc.application.authentication import BearerCredential
 from ai_dlc.domain.identity import Principal
+
+from .tasks import PrincipalUser
 
 MAX_BODY_BYTES = 1_048_576
 Authenticate = Callable[[BearerCredential], Principal]
@@ -38,12 +42,14 @@ class CapabilityHostApp:
         self,
         handler: DefaultRequestHandler,
         authenticate: Authenticate,
-        preflight: Callable[[Principal, Any], None],
+        preflight: Callable[[Principal, Any], dict[str, Any]],
+        authorize_task: Callable[[Principal, Task], dict[str, Any]],
+        tasks: TaskStore,
         *,
         endpoint_path: str = "/a2a",
     ) -> None:
         self._handler, self._authenticate, self._path = handler, authenticate, endpoint_path
-        self._preflight = preflight
+        self._preflight, self._authorize_task, self._tasks = preflight, authorize_task, tasks
 
     async def __call__(self, scope: dict[str, Any], receive, send) -> None:
         if scope["type"] != "http":
@@ -68,17 +74,22 @@ class CapabilityHostApp:
             principal = self._principal(scope)
             payload = await self._payload(receive)
             method, params, request_id = self._parse(payload)
-            self._preflight(principal, params)
-            call = ServerCallContext(state={"principal": principal})
+            user = PrincipalUser(principal)  # the SDK owner scope is the authenticated principal
             if method == "SendMessage":
+                state = self._preflight(principal, params)
+                call = ServerCallContext(user=user, state={"principal": principal, **state})
                 result = await self._handler.on_message_send(params, call)
             else:
-                result = await self._handler.on_cancel_task(params, call)
+                result = await self._cancel(principal, user, params)
             return 200, {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": json_format.MessageToDict(result) if result is not None else None,
             }
+        except (TaskNotFoundError, TaskNotCancelableError) as error:
+            if isinstance(error, TaskNotFoundError):
+                return 404, {"error": "task_not_found"}
+            return 409, {"error": "task_not_cancelable"}
         except _Rejected as rejected:
             return rejected.status, {"error": rejected.code}
         except PermissionError:
@@ -87,6 +98,23 @@ class CapabilityHostApp:
             return 400, {"error": "invalid_request"}
         except Exception:  # noqa: BLE001 - nothing internal is exposed to the caller
             return 500, {"error": "server_error"}
+
+    async def _cancel(self, principal: Principal, user: PrincipalUser, params):
+        """Cancel only a task this principal owns, whose initiative they may still act in.
+
+        Ownership and initiative come from the persisted task, never from the payload. A task that
+        is missing, owned by someone else, or no longer authorized answers identically.
+        """
+        probe = ServerCallContext(user=user, state={"principal": principal})
+        task = await self._tasks.get(params.id, probe)
+        if task is None:
+            raise _Rejected(404, "task_not_found")
+        try:
+            state = self._authorize_task(principal, task)
+        except Exception:
+            raise _Rejected(404, "task_not_found") from None
+        call = ServerCallContext(user=user, state={"principal": principal, **state})
+        return await self._handler.on_cancel_task(params, call)
 
     def _principal(self, scope) -> Principal:
         try:

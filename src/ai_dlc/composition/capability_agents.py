@@ -32,14 +32,19 @@ from typing import Any, Protocol
 
 from a2a.server.agent_execution import RequestContext
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
-from a2a.types import AgentCard, AgentInterface
+from a2a.types import AgentCard, AgentInterface, Task
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 from google.protobuf import json_format
 from pydantic import Field, field_validator
 
 from ai_dlc.adapters.capability_agents.host import CapabilityHostApp
+from ai_dlc.adapters.capability_agents.tasks import (
+    HostedA2AExecutor,
+    OwnedTaskStore,
+    principal_owner,
+    stamp_of,
+)
 from ai_dlc.application.agent_harness import (
-    A2AServerAdapter,
     AgentContext,
     ContextAssembler,
     EstimatingTokenCounter,
@@ -66,6 +71,7 @@ from ai_dlc.application.capability_agents.implementation import (
 )
 from ai_dlc.application.capability_agents.investigation import InvestigationAgent
 from ai_dlc.application.capability_agents.settings import CapabilitySettingsProvider
+from ai_dlc.application.capability_agents.tools import READ_ONLY_WORKSPACE, ReadOnlyToolProvider
 from ai_dlc.application.capability_agents.verification import (
     GeneratorProvenanceSource,
     ReviewRecorder,
@@ -254,18 +260,49 @@ class CapabilityTrustResolver:
         principal = request.call_context.state.get("principal")
         if not isinstance(principal, Principal):
             raise PermissionError("unauthenticated")
+        if request.message is None:  # cancellation: no SendMessage lineage envelope exists
+            # The host already proved ownership from the persisted task and put the persisted
+            # initiative in the call state; membership and capability are re-checked here.
+            initiative = request.call_context.state.get("initiative_id")
+            task_id, context_id = request.task_id, request.context_id
+            if not (isinstance(initiative, str) and task_id and context_id):
+                raise PermissionError("unknown task")
+            envelope = self._control_envelope(task_id, context_id, initiative)
+            return self._context(principal, envelope, task_id)
         return self._context(principal, (request.metadata or {}).get(_NAMESPACE), request.task_id)
 
-    def preflight(self, principal: Principal, request: Any) -> None:
+    def preflight(self, principal: Principal, request: Any) -> dict[str, Any]:
         """Admit or reject at the receiving boundary, before the SDK starts any task.
 
         Raises ``PermissionError`` (not a member, capability not granted, unknown execution) or
         ``ValueError`` (malformed lineage). The same checks run again when the context is bound.
         """
-        if not hasattr(request, "metadata") or not hasattr(request, "message"):
-            return  # task control carries no new work
         metadata = json_format.MessageToDict(request.metadata) if request.metadata else {}
-        self._context(principal, metadata.get(_NAMESPACE), "preflight")
+        envelope = metadata.get(_NAMESPACE)
+        self._context(principal, envelope, "preflight")
+        return {"initiative_id": envelope["initiative_id"]}
+
+    def authorize_task(self, principal: Principal, task: Task) -> dict[str, Any]:
+        """Re-authorize control of a stored task from its persisted stamp (not the payload)."""
+        owner, initiative = stamp_of(task)
+        if owner != principal_owner(principal) or initiative is None:
+            raise PermissionError("not the task owner")
+        self._context(
+            principal, self._control_envelope(task.id, task.context_id, initiative), task.id
+        )
+        return {"initiative_id": initiative}
+
+    @staticmethod
+    def _control_envelope(task_id: str, context_id: str, initiative: str) -> dict[str, Any]:
+        # Lineage identifiers for control are derived from the persisted task; cancellation needs
+        # only identity and initiative, and the task id is already a bounded SDK identifier.
+        return {
+            "initiative_id": initiative,
+            "request_id": task_id,
+            "correlation_id": task_id,
+            "trace_id": task_id,
+            "session_id": context_id,
+        }
 
     def _context(self, principal: Principal, envelope: Any, task_id: str | None) -> AgentContext:
         if not isinstance(envelope, dict):
@@ -353,15 +390,21 @@ class CapabilityHost:
             review_ceiling=self._review_ceiling,
             io_timeout_seconds=config.io_timeout_seconds,
         )
-        self.adapter = A2AServerAdapter(self.agent, self.resolver)
+        self.adapter = HostedA2AExecutor(self.agent, self.resolver)
         self.manifest = capability_manifest(
             config.capability, endpoint=config.public_url, agent_version=config.agent_version
         )
         self.card = self._card(self.manifest)
-        self.handler = build_a2a_handler(
-            self.adapter, self.card, deps.task_store or InMemoryTaskStore()
+        # Ownership is enforced on top of whichever (shared) store is injected.
+        self.tasks = OwnedTaskStore(deps.task_store or InMemoryTaskStore())
+        self.handler = build_a2a_handler(self.adapter, self.card, self.tasks)
+        self.app = CapabilityHostApp(
+            self.handler,
+            self._authenticate,
+            self.resolver.preflight,
+            self.resolver.authorize_task,
+            self.tasks,
         )
-        self.app = CapabilityHostApp(self.handler, self._authenticate, self.resolver.preflight)
 
     # -- wiring ----------------------------------------------------------------------------
 
@@ -369,7 +412,10 @@ class CapabilityHost:
     def _validate(config: CapabilityHostConfig, deps: CapabilityHostDependencies) -> None:
         capability = config.capability
         missing = []
-        if capability is Capability.IMPLEMENTATION and deps.workspace_handler is None:
+        if (
+            capability in (Capability.IMPLEMENTATION, Capability.CODE_ANALYSIS)
+            and deps.workspace_handler is None
+        ):
             missing.append("workspace_handler")
         if capability is Capability.IMPLEMENTATION and deps.check_records is None:
             missing.append("check_records")
@@ -430,6 +476,14 @@ class CapabilityHost:
         capability = self.config.capability
         if capability is Capability.IMPLEMENTATION:
             providers.append(LocalWorkspaceToolProvider(self.deps.workspace_handler, trusted))
+        elif capability is Capability.CODE_ANALYSIS:
+            # Read-only at the trusted boundary: only prepare/list/read/status/diff are reachable.
+            providers.append(
+                ReadOnlyToolProvider(
+                    LocalWorkspaceToolProvider(self.deps.workspace_handler, trusted),
+                    READ_ONLY_WORKSPACE,
+                )
+            )
         # One provider per invocation: it counts calls and remembers which deployment answered.
         model = GovernedModelProvider(
             self.deps.model_client,
