@@ -163,3 +163,8 @@ definitions in `infrastructure/observability/`.
 [Audit trail](docs/architecture/audit-trail.md) describes the append-only audit
 events committed with workspace, task, execution and artifact changes, the
 redaction policy, and the storage controls a deployment still has to provide.
+
+[Knowledge topology](docs/architecture/knowledge-topology.md) is the design for
+pgvector layouts behind Resource Bindings, the chunk metadata model and the
+retrieval port. It is a design with a tested logical contract; no PostgreSQL
+adapter or instance exists.
