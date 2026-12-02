@@ -38,6 +38,10 @@ def _guard(operation):
     return wrapped
 
 
+# Index pages examined per listing call while filling one page of current results.
+_LISTING_ROUNDS = 4
+
+
 class DynamoDbWorkspaceRepository:
     def __init__(self, client, table_name: str):
         self._table = OperationalTable(client, table_name)
@@ -129,11 +133,50 @@ class DynamoDbWorkspaceRepository:
         self._replace(self._workspace_item(workspace), expected_revision, audit=audit)
         return workspace
 
+    def _current_workspaces(self, partition, current, *, limit, cursor, **query):
+        """List workspaces through an index, returning only what the base table says now.
+
+        A global secondary index is eventually consistent: after a workspace becomes
+        private, is archived or changes owner, the index can still return its old entry
+        and old document for a while. Index rows are therefore only candidates. Each one
+        is re-read from the base table with a consistent read, and the authoritative
+        record is returned only if `current(workspace)` still holds. The index's copy of
+        the document is never returned. A failed base read fails the listing.
+
+        Candidates are fetched exactly as many at a time as are still needed, so the
+        cursor always points just past the last candidate examined: nothing is skipped
+        or repeated across pages. A page can be short (even empty) and still carry a
+        cursor when the bounded number of rounds runs out; callers follow the cursor.
+        """
+        found: list[Workspace] = []
+        for _ in range(_LISTING_ROUNDS):
+            candidates, cursor = self._table.query(
+                partition, limit=limit - len(found), cursor=cursor, newest_first=True, **query
+            )
+            for candidate in candidates:
+                item = self._table.get(candidate["pk"], candidate["sk"])
+                if item is None or item.get("entity") != "workspace":
+                    continue  # deleted since the index entry was written
+                workspace = Workspace.model_validate_json(item["doc"])
+                if (
+                    keys.workspace_pk(workspace.initiative_id, workspace.workspace_id),
+                    keys.META,
+                ) != (candidate["pk"], candidate["sk"]):
+                    raise ValueError("workspace record does not match its key")
+                if current(workspace):
+                    found.append(workspace)
+            if cursor is None or len(found) >= limit:
+                break
+        return Page[Workspace](items=tuple(found), next_cursor=cursor)
+
     @_guard
     def list_owned(self, initiative_id, provider, principal_id, status, *, limit, cursor):
-        return self._page(
-            Workspace,
+        return self._current_workspaces(
             keys.owner_gsi2pk(initiative_id, provider, principal_id),
+            lambda w: (
+                (w.initiative_id, w.owner_provider, w.owner_id, w.status)
+                == (initiative_id, provider, principal_id, status)
+            ),
             prefix=keys.owner_workspace_gsi2sk(status),
             index=GSI2,
             limit=limit,
@@ -142,9 +185,11 @@ class DynamoDbWorkspaceRepository:
 
     @_guard
     def list_shared(self, initiative_id, status, *, limit, cursor):
-        return self._page(
-            Workspace,
+        return self._current_workspaces(
             keys.shared_workspaces_gsi1pk(initiative_id, status),
+            lambda w: (
+                (w.initiative_id, w.visibility, w.status) == (initiative_id, "initiative", status)
+            ),
             index=GSI1,
             limit=limit,
             cursor=cursor,

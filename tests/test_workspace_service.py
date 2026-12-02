@@ -476,3 +476,155 @@ def test_http_host_exposes_strict_authenticated_workspace_operations():
         )
 
     asyncio.run(run())
+
+
+# -- eventually consistent index listings (PR #48 review) ------------------------------------
+
+
+class LaggingIndexes:
+    """A DynamoDB client whose global secondary indexes stopped propagating at `freeze()`.
+
+    Base-table reads and all writes go to the live table. Index queries are answered from
+    the table as it was when the indexes froze, which is what a GSI that has not yet
+    applied later writes returns. The local double itself updates indexes immediately.
+    """
+
+    def __init__(self, live):
+        self._live, self._frozen = live, None
+        self.index_queries = 0
+
+    def freeze(self):
+        from copy import deepcopy
+
+        from ai_dlc.adapters.dynamodb.local import LocalDynamoDbClient
+        from ai_dlc.adapters.dynamodb.schema import table_definition
+
+        self._frozen = LocalDynamoDbClient(table_definition(TABLE))
+        self._frozen._tables[TABLE]["items"] = deepcopy(self._live._tables[TABLE]["items"])
+
+    def query(self, **kwargs):
+        if kwargs.get("IndexName") and self._frozen is not None:
+            self.index_queries += 1
+            return self._frozen.query(**kwargs)
+        return self._live.query(**kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._live, name)
+
+
+def lagging(w):
+    client = LaggingIndexes(w.client)
+    w.service.repository._table._client = client
+    return client
+
+
+def shared_page(w, principal=PEER, **fields):
+    return w.service.list(
+        ListWorkspaces(initiative_id=AID, scope="initiative", **fields), principal
+    )
+
+
+def test_stale_shared_index_cannot_reveal_a_workspace_that_became_private():
+    w = World()
+    created = w.create(visibility="initiative", description="acquisition plan")
+    assert [x.workspace_id for x in shared_page(w).items] == [created.workspace_id]
+    index = lagging(w)
+    index.freeze()  # the index keeps the initiative-visible entry and document
+    w.service.update(
+        UpdateWorkspace(**ref(created), expected_revision=1, visibility="private"), OWNER
+    )
+
+    # The simulation is real: the index itself still serves the old document.
+    stale = index.query(
+        TableName=TABLE,
+        IndexName="gsi1",
+        KeyConditionExpression="#p = :p",
+        ExpressionAttributeNames={"#p": "gsi1pk"},
+        ExpressionAttributeValues={":p": {"S": f"INIT#{AID}#WSSHARED#active"}},
+    )["Items"]
+    assert len(stale) == 1 and "acquisition plan" in stale[0]["doc"]["S"]
+    assert '"visibility":"initiative"' in stale[0]["doc"]["S"]
+
+    for principal in (PEER, VIEWER, ADMIN):
+        page = shared_page(w, principal)
+        assert page.items == () and page.next_cursor is None
+        assert "acquisition plan" not in page.model_dump_json()
+    assert index.index_queries >= 4
+    # Direct access is still refused, with the same answer as a missing workspace.
+    assert code(lambda: w.service.open(WorkspaceRef(**ref(created)), PEER)) == (
+        "workspace_not_found"
+    )
+    # The owner still sees it, as the authoritative (private) record, not the index copy.
+    (mine,) = w.service.list(ListWorkspaces(initiative_id=AID, scope="mine"), OWNER).items
+    assert (mine.visibility, mine.revision) == ("private", 2)
+
+
+def test_stale_index_entries_for_archived_and_deleted_workspaces_are_dropped():
+    w = World()
+    archived = w.create(visibility="initiative")
+    deleted = w.create(visibility="initiative")
+    kept = w.create(visibility="initiative")
+    index = lagging(w)
+    index.freeze()
+    w.service.archive(ArchiveWorkspace(**ref(archived), expected_revision=1), OWNER)
+    del w.client._tables[TABLE]["items"][(f"INIT#{AID}#WS#{deleted.workspace_id}", "META")]
+
+    # The stale `active` partitions still list all three; only the current one is returned.
+    assert [x.workspace_id for x in shared_page(w).items] == [kept.workspace_id]
+    mine = w.service.list(ListWorkspaces(initiative_id=AID, scope="mine"), OWNER)
+    assert [x.workspace_id for x in mine.items] == [kept.workspace_id]
+    # The archived listing reads its own (stale, still empty) partition: late, never wrong.
+    assert shared_page(w, status="archived").items == ()
+    index.freeze()  # the index catches up
+    (now_archived,) = shared_page(w, status="archived").items
+    assert (now_archived.workspace_id, now_archived.status) == (archived.workspace_id, "archived")
+
+
+def test_listing_fails_closed_when_the_authoritative_read_fails():
+    w = World()
+    w.create(visibility="initiative", description="acquisition plan")
+    index = lagging(w)
+    index.freeze()
+    for failure in ("AccessDeniedException", "InternalServerError"):
+        w.client.fail("get_item", failure)
+        with pytest.raises(WorkspaceError) as error:
+            shared_page(w)
+        # No fallback to the index's copy of the document.
+        assert error.value.code == "workspace_storage_failed"
+        assert "acquisition" not in str(error.value)
+    # A base record that does not belong to the candidate's key is a storage failure.
+    key = next(k for k in w.client._tables[TABLE]["items"] if k[1] == "META")
+    item = w.client._tables[TABLE]["items"][key]
+    item["doc"] = {"S": item["doc"]["S"].replace(AID, B.initiative.id)}
+    assert code(lambda: shared_page(w)) == "workspace_storage_failed"
+
+
+def test_pagination_stays_exact_when_stale_candidates_are_filtered():
+    w = World()
+    created = [w.create(visibility="initiative") for _ in range(13)]
+    index = lagging(w)
+    index.freeze()
+    # The nine newest become private after the index froze, plus one in the middle of the rest.
+    hidden = {x.workspace_id for x in (*created[4:], created[1])}
+    for workspace in created:
+        if workspace.workspace_id in hidden:
+            w.service.update(
+                UpdateWorkspace(**ref(workspace), expected_revision=1, visibility="private"),
+                OWNER,
+            )
+    expected = [x.workspace_id for x in reversed(created) if x.workspace_id not in hidden]
+    assert len(expected) == 3
+
+    pages, cursor = [], None
+    for _ in range(20):
+        page = shared_page(w, limit=2, cursor=cursor)
+        pages.append([x.workspace_id for x in page.items])
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    assert cursor is None
+    # The first call examined 4 rounds x 2 candidates, all hidden: an empty page with a cursor.
+    assert pages[0] == [] and all(len(page) <= 2 for page in pages)
+    # Nothing skipped, nothing repeated, newest first.
+    assert [item for page in pages for item in page] == expected
+    assert {x.visibility for x in shared_page(w, limit=100).items} == {"initiative"}

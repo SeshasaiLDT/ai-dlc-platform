@@ -245,7 +245,7 @@ class WorkspaceService:
         request = ListWorkspaces.model_validate(request.model_dump())
         self.trusted(principal, request.initiative_id)
         if request.scope == "mine":
-            return self.repository.list_owned(
+            page = self.repository.list_owned(
                 request.initiative_id,
                 principal.provider,
                 principal.subject_id,
@@ -253,8 +253,25 @@ class WorkspaceService:
                 limit=request.limit,
                 cursor=request.cursor,
             )
-        return self.repository.list_shared(
-            request.initiative_id, request.status, limit=request.limit, cursor=request.cursor
+        else:
+            page = self.repository.list_shared(
+                request.initiative_id, request.status, limit=request.limit, cursor=request.cursor
+            )
+        # The repository returns authoritative records. Whatever it returns, metadata the
+        # caller could not open directly is never listed.
+        return Page[Workspace](
+            items=tuple(
+                workspace
+                for workspace in page.items
+                if workspace.initiative_id == request.initiative_id
+                and workspace.status == request.status
+                and (
+                    self._owns(workspace, principal)
+                    if request.scope == "mine"
+                    else workspace.visibility == "initiative"
+                )
+            ),
+            next_cursor=page.next_cursor,
         )
 
     def open(self, request: WorkspaceRef, principal: Principal) -> WorkspaceView:
