@@ -1,0 +1,598 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "AI-DLC platform alarms and dashboard generated from the metric catalog.",
+  "Parameters": {
+    "AlarmTopicArn": {
+      "Type": "String",
+      "Description": "SNS topic that receives alarm notifications."
+    },
+    "DashboardName": {
+      "Type": "String",
+      "Default": "ai-dlc-platform"
+    }
+  },
+  "Resources": {
+    "PlatformFailuresApi": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "api operations failing for platform reasons (storage, configuration, internal). Ours to fix.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "api"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "platform"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 3,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "PlatformFailuresStep": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "step operations failing for platform reasons (storage, configuration, internal). Ours to fix.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "step"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "platform"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 3,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "PlatformFailuresA2A": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "a2a operations failing for platform reasons (storage, configuration, internal). Ours to fix.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "a2a"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "platform"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 3,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "DependencyFailuresStep": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "step calls failing in a downstream dependency (remote agent, tool or model).",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "step"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "dependency"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 10,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "DependencyFailuresA2A": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "a2a calls failing in a downstream dependency (remote agent, tool or model).",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "a2a"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "dependency"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 10,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "DependencyFailuresTool": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "tool calls failing in a downstream dependency (remote agent, tool or model).",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "tool"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "dependency"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 10,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "DependencyFailuresModel": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "model calls failing in a downstream dependency (remote agent, tool or model).",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "model"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "dependency"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 10,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "DependencyFailuresGateway": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "gateway calls failing in a downstream dependency (remote agent, tool or model).",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "gateway"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "dependency"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 10,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "UnclassifiedFailures": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Failures with an error code the platform does not classify yet.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "failures",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "step"
+          },
+          {
+            "Name": "failure_domain",
+            "Value": "unclassified"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "UncertainExecutions": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Executions whose remote outcome is unknown; they wait for reconciliation.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "task.executions.uncertain",
+        "Dimensions": [],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 5,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "ModelBudgetExhausted": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Model calls blocked because a budget is exhausted.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "model.budget.exhausted",
+        "Dimensions": [],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "ModelAccountingUnknown": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "Model usage or cost could not be determined; cost indicators are incomplete.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "model.accounting.unknown",
+        "Dimensions": [],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 5,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Sum"
+      }
+    },
+    "SlowApprovals": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "p95 time from approval request to approval exceeds four hours.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "approval.wait_ms",
+        "Dimensions": [
+          {
+            "Name": "outcome",
+            "Value": "approved"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 14400000,
+        "ComparisonOperator": "GreaterThanThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "ExtendedStatistic": "p95"
+      }
+    },
+    "NoReadyAgentInvestigation": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "No enabled, healthy agent is registered for investigation.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "capability.agents.ready",
+        "Dimensions": [
+          {
+            "Name": "capability",
+            "Value": "investigation"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 2,
+        "Threshold": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "TreatMissingData": "breaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Minimum"
+      }
+    },
+    "NoReadyAgentChangeImpact": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "No enabled, healthy agent is registered for change_impact.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "capability.agents.ready",
+        "Dimensions": [
+          {
+            "Name": "capability",
+            "Value": "change_impact"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 2,
+        "Threshold": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "TreatMissingData": "breaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Minimum"
+      }
+    },
+    "NoReadyAgentCodeAnalysis": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "No enabled, healthy agent is registered for code_analysis.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "capability.agents.ready",
+        "Dimensions": [
+          {
+            "Name": "capability",
+            "Value": "code_analysis"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 2,
+        "Threshold": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "TreatMissingData": "breaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Minimum"
+      }
+    },
+    "NoReadyAgentImplementation": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "No enabled, healthy agent is registered for implementation.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "capability.agents.ready",
+        "Dimensions": [
+          {
+            "Name": "capability",
+            "Value": "implementation"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 2,
+        "Threshold": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "TreatMissingData": "breaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Minimum"
+      }
+    },
+    "NoReadyAgentVerification": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "No enabled, healthy agent is registered for verification.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "capability.agents.ready",
+        "Dimensions": [
+          {
+            "Name": "capability",
+            "Value": "verification"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 2,
+        "Threshold": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "TreatMissingData": "breaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Minimum"
+      }
+    },
+    "TelemetryDroppedSpans": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "The spans telemetry path is dropping data.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "telemetry.dropped",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "spans"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Maximum"
+      }
+    },
+    "TelemetryDroppedMetrics": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "The metrics telemetry path is dropping data.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "telemetry.dropped",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "metrics"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Maximum"
+      }
+    },
+    "TelemetryDroppedObservers": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "The observers telemetry path is dropping data.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "telemetry.dropped",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "observers"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Maximum"
+      }
+    },
+    "TelemetryDroppedAudit": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "The audit telemetry path is dropping data.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "telemetry.dropped",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "audit"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Maximum"
+      }
+    },
+    "Dashboard": {
+      "Type": "AWS::CloudWatch::Dashboard",
+      "Properties": {
+        "DashboardName": {
+          "Ref": "DashboardName"
+        },
+        "DashboardBody": {
+          "Fn::Sub": "{\"widgets\":[{\"height\":2,\"properties\":{\"markdown\":\"## Task outcomes\"},\"type\":\"text\",\"width\":24,\"x\":0,\"y\":0},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,outcome} MetricName=\\\"task.executions.finished\\\"', 'Sum', 300)\",\"label\":\"task.executions.finished\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Executions finished by outcome\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":2},{\"height\":6,\"properties\":{\"metrics\":[[\"AIDLC/Platform\",\"task.execution.duration_ms\",\"outcome\",\"succeeded\",{\"label\":\"p50\",\"stat\":\"p50\"}],[\"AIDLC/Platform\",\"task.execution.duration_ms\",\"outcome\",\"succeeded\",{\"label\":\"p95\",\"stat\":\"p95\"}]],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Execution duration p50 / p95 (succeeded)\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":2},{\"height\":2,\"properties\":{\"markdown\":\"## Failures: platform vs downstream dependency\\n`failure_domain=platform` is ours to fix (storage, configuration, internal). `dependency` is a remote agent, tool or model. `caller` is a rejected request.\"},\"type\":\"text\",\"width\":24,\"x\":0,\"y\":8},{\"height\":6,\"properties\":{\"metrics\":[[\"AIDLC/Platform\",\"failures\",\"source\",\"api\",\"failure_domain\",\"platform\",{\"label\":\"api\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"step\",\"failure_domain\",\"platform\",{\"label\":\"step\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"a2a\",\"failure_domain\",\"platform\",{\"label\":\"a2a\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"tool\",\"failure_domain\",\"platform\",{\"label\":\"tool\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"model\",\"failure_domain\",\"platform\",{\"label\":\"model\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"gateway\",\"failure_domain\",\"platform\",{\"label\":\"gateway\",\"stat\":\"Sum\"}]],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"PLATFORM failures by source\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":10},{\"height\":6,\"properties\":{\"metrics\":[[\"AIDLC/Platform\",\"failures\",\"source\",\"step\",\"failure_domain\",\"dependency\",{\"label\":\"step\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"a2a\",\"failure_domain\",\"dependency\",{\"label\":\"a2a\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"tool\",\"failure_domain\",\"dependency\",{\"label\":\"tool\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"model\",\"failure_domain\",\"dependency\",{\"label\":\"model\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"failures\",\"source\",\"gateway\",\"failure_domain\",\"dependency\",{\"label\":\"gateway\",\"stat\":\"Sum\"}]],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"DEPENDENCY failures by source\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":10},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\\\"step.attempts\\\" failure_domain=\\\"platform\\\"', 'Sum', 300)\",\"label\":\"step.attempts\"},{\"expression\":\"SEARCH('{AIDLC/Platform,operation,status_class,failure_domain} MetricName=\\\"api.requests\\\" failure_domain=\\\"platform\\\"', 'Sum', 300)\",\"label\":\"api.requests\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Platform failures by capability and API operation\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":16},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\\\"step.attempts\\\" failure_domain=\\\"dependency\\\"', 'Sum', 300)\",\"label\":\"step.attempts\"},{\"expression\":\"SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\\\"tool.invocations\\\" failure_domain=\\\"dependency\\\"', 'Sum', 300)\",\"label\":\"tool.invocations\"},{\"expression\":\"SEARCH('{AIDLC/Platform,model_role,outcome,failure_domain} MetricName=\\\"model.calls\\\" failure_domain=\\\"dependency\\\"', 'Sum', 300)\",\"label\":\"model.calls\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Dependency failures by capability, tool and model role\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":16},{\"height\":6,\"properties\":{\"metrics\":[[\"AIDLC/Platform\",\"task.executions.uncertain\",{\"label\":\"task.executions.uncertain\",\"stat\":\"Sum\"}],{\"expression\":\"SEARCH('{AIDLC/Platform,capability,outcome} MetricName=\\\"step.reconciliations\\\"', 'Sum', 300)\",\"label\":\"step.reconciliations\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Uncertain executions and reconciliations\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":22},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\\\"step.attempts\\\" failure_domain=\\\"unclassified\\\"', 'Sum', 300)\",\"label\":\"step.attempts\"},{\"expression\":\"SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\\\"a2a.dispatches\\\" failure_domain=\\\"unclassified\\\"', 'Sum', 300)\",\"label\":\"a2a.dispatches\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Unclassified failures (classify these)\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":22},{\"height\":2,\"properties\":{\"markdown\":\"## Latency\"},\"type\":\"text\",\"width\":24,\"x\":0,\"y\":28},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,capability} MetricName=\\\"a2a.dispatch.duration_ms\\\"', 'p95', 300)\",\"label\":\"a2a.dispatch.duration_ms\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"A2A dispatch p95 by capability\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":30},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,tool} MetricName=\\\"tool.duration_ms\\\"', 'p95', 300)\",\"label\":\"tool.duration_ms\"},{\"expression\":\"SEARCH('{AIDLC/Platform,model_role} MetricName=\\\"model.call.duration_ms\\\"', 'p95', 300)\",\"label\":\"model.call.duration_ms\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Tool and model call p95\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":30},{\"height\":2,\"properties\":{\"markdown\":\"## Model usage and cost indicators\"},\"type\":\"text\",\"width\":24,\"x\":0,\"y\":36},{\"height\":6,\"properties\":{\"metrics\":[[\"AIDLC/Platform\",\"model.tokens.input\",{\"label\":\"input\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"model.tokens.output\",{\"label\":\"output\",\"stat\":\"Sum\"}]],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Tokens\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":38},{\"height\":6,\"properties\":{\"metrics\":[[\"AIDLC/Platform\",\"model.cost.recorded\",{\"label\":\"recorded cost\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"model.budget.exhausted\",{\"label\":\"budget blocks\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"model.quota.exhausted\",{\"label\":\"quota blocks\",\"stat\":\"Sum\"}],[\"AIDLC/Platform\",\"model.accounting.unknown\",{\"label\":\"unknown accounting\",\"stat\":\"Sum\"}]],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Recorded cost and budget blocks\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":38},{\"height\":2,\"properties\":{\"markdown\":\"## Agents, tools and approvals\"},\"type\":\"text\",\"width\":24,\"x\":0,\"y\":44},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,capability} MetricName=\\\"capability.agents.ready\\\"', 'Minimum', 300)\",\"label\":\"capability.agents.ready\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Ready agents per capability\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":46},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\\\"gateway.tool.calls\\\"', 'Sum', 300)\",\"label\":\"gateway.tool.calls\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Gateway tool calls by outcome\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":46},{\"height\":6,\"properties\":{\"metrics\":[[\"AIDLC/Platform\",\"approval.wait_ms\",\"outcome\",\"approved\",{\"label\":\"p50\",\"stat\":\"p50\"}],[\"AIDLC/Platform\",\"approval.wait_ms\",\"outcome\",\"approved\",{\"label\":\"p95\",\"stat\":\"p95\"}]],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Approval wait p50 / p95 (approved)\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":0,\"y\":52},{\"height\":6,\"properties\":{\"metrics\":[{\"expression\":\"SEARCH('{AIDLC/Platform,source} MetricName=\\\"telemetry.dropped\\\"', 'Maximum', 300)\",\"label\":\"telemetry.dropped\"}],\"period\":300,\"region\":\"${AWS::Region}\",\"title\":\"Telemetry dropped\",\"view\":\"timeSeries\"},\"type\":\"metric\",\"width\":12,\"x\":12,\"y\":52}]}"
+        }
+      }
+    }
+  }
+}

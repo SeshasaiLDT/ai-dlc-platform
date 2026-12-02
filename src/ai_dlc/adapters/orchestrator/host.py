@@ -5,16 +5,34 @@ import json
 import os
 from dataclasses import dataclass
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import ValidationError
 
 from ai_dlc.application.agent_harness.models import ContractModel
 from ai_dlc.application.authentication import AuthenticationService, BearerCredential
+from ai_dlc.application.observability.ids import execution_span_id
 from ai_dlc.application.orchestrator.service import Orchestrator, SingleAgentRequest
 from ai_dlc.application.planning import PlanError, PlanningRequest, PlanningService
 from ai_dlc.application.workflow.executor import ExecutePlanRequest, WorkflowExecutor
 from ai_dlc.application.workflow.recovery import RecoveryService
-from ai_dlc.application.workflow.recovery_models import ExecutionRequest, StartExecution
+from ai_dlc.application.workflow.recovery_models import (
+    ExecutionRequest,
+    StartExecution,
+    public_execution,
+)
+
+from .operations import OPERATIONS, dispatch
+
+_OPERATION_NAMES = frozenset(OPERATIONS) | {
+    "invoke",
+    "plan",
+    "execute_plan",
+    "start_execution",
+    "execution_status",
+    "resume_execution",
+    "cancel_execution",
+}
 
 
 class PlanInvocation(ContractModel):
@@ -44,16 +62,65 @@ class Dependencies:
     planning: PlanningService | None = None
     executor: WorkflowExecutor | None = None
     recovery: RecoveryService | None = None
+    # Epic AIDLC-8 operational services; each absent service answers 503 for its operations.
+    workspaces: object | None = None
+    tasks: object | None = None
+    artifacts: object | None = None
+    traces: object | None = None
+    metrics: object | None = None
+    # AuditQueryService: read-only. No operation changes or removes an audit event.
+    audit: object | None = None
+    # Optional Tracer: one `api.request` span per authenticated invocation.
+    tracer: object | None = None
 
 
 class RuntimeApp:
     def __init__(self, dependencies: Dependencies):
         self.dependencies = dependencies
 
+    def _trace(self, started, operation, initiative, status, body) -> list:
+        """Emit the API span and return correlation headers. Identifiers are server issued."""
+        request_id = uuid4().hex
+        headers = [(b"x-request-id", request_id.encode())]
+        tracer = self.dependencies.tracer
+        if tracer is None or started is None:
+            return headers
+        try:
+            ok = status == 200 and isinstance(body, dict)
+            execution = body.get("execution") if ok else None
+            source = execution if isinstance(execution, dict) else body if ok else {}
+            trace_id, execution_id = source.get("trace_id"), source.get("execution_id")
+            known = isinstance(trace_id, str) and isinstance(execution_id, str)
+            span = tracer.emit(
+                trace_id=trace_id if known else uuid4().hex,
+                span_id=uuid4().hex[:16],
+                # Shown under the execution it acted on, when there is one.
+                parent_span_id=execution_span_id(trace_id, execution_id) if known else None,
+                name="api.request",
+                kind="api",
+                start=started,
+                end=max(started, tracer.now()),
+                status="ok" if status < 400 else "error",
+                error_code=body.get("error") if isinstance(body, dict) else None,
+                # Request fields describe the call only once it has been authorized.
+                initiative_id=initiative if ok else None,
+                correlation_id=source.get("correlation_id") if known else None,
+                request_id=request_id,
+                execution_id=execution_id if known else None,
+                attributes={"operation": operation, "http_status": status},
+            )
+            if span is not None:
+                headers.append((b"x-trace-id", span.trace_id.encode()))
+        except Exception:  # noqa: S110 - telemetry must not affect the response
+            pass
+        return headers
+
     async def __call__(self, scope, receive, send):
         status, body = 404, {"error": "not_found"}
         if scope["type"] != "http":
             return
+        tracer = self.dependencies.tracer
+        started, operation, initiative = None, "unknown", None
         if scope["path"] == "/ping" and scope["method"] == "GET":
             status, body = 200, {"status": "Healthy"}
         elif scope["path"] == "/invocations" and scope["method"] == "POST":
@@ -68,6 +135,7 @@ class RuntimeApp:
             except Exception:
                 status, body = 401, {"error": "authentication_failed"}
             else:
+                started = tracer.now() if tracer is not None else None
                 data = bytearray()
                 while True:
                     event = await receive()
@@ -82,7 +150,17 @@ class RuntimeApp:
                     if len(data) > 1_048_576:
                         raise ValueError("payload too large")
                     payload = json.loads(bytes(data))
-                    if isinstance(payload, dict) and payload.get("operation") == "plan":
+                    if isinstance(payload, dict):
+                        named = payload.get("operation", "invoke")
+                        operation = named if named in _OPERATION_NAMES else "unknown"
+                        inner = payload.get("request")
+                        claimed = (inner if isinstance(inner, dict) else payload).get(
+                            "initiative_id"
+                        )
+                        initiative = claimed if isinstance(claimed, str) else None
+                    if isinstance(payload, dict) and payload.get("operation") in OPERATIONS:
+                        request = payload
+                    elif isinstance(payload, dict) and payload.get("operation") == "plan":
                         request = PlanInvocation.model_validate(payload)
                     elif isinstance(payload, dict) and payload.get("operation") == "execute_plan":
                         request = ExecuteInvocation.model_validate(payload)
@@ -101,7 +179,11 @@ class RuntimeApp:
                 except (ValidationError, ValueError):
                     status, body = 400, {"error": "invalid_request"}
                 else:
-                    if isinstance(request, (ExecuteInvocation, StartInvocation, ControlInvocation)):
+                    if isinstance(request, dict):
+                        status, body = await dispatch(self.dependencies, request, principal)
+                    elif isinstance(
+                        request, (ExecuteInvocation, StartInvocation, ControlInvocation)
+                    ):
                         recovery = self.dependencies.recovery
                         if recovery is None:
                             status, body = 503, {"error": "recovery_not_configured"}
@@ -131,20 +213,7 @@ class RuntimeApp:
                                     result = await recovery.cancel(request.request, principal)
                                 else:
                                     result = await recovery.resume(request.request, principal)
-                                status, body = (
-                                    200,
-                                    result.model_dump(
-                                        mode="json",
-                                        exclude={
-                                            "claim_token": True,
-                                            "steps": {
-                                                "__all__": {
-                                                    "attempts": {"__all__": {"endpoint": True}}
-                                                }
-                                            },
-                                        },
-                                    ),
-                                )
+                                status, body = 200, public_execution(result)
                             except PlanError as error:
                                 status = 403 if error.code == "authorization_failed" else 409
                                 if (
@@ -180,7 +249,10 @@ class RuntimeApp:
             {
                 "type": "http.response.start",
                 "status": status,
-                "headers": [(b"content-type", b"application/json")],
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    *self._trace(started, operation, initiative, status, body),
+                ],
             }
         )
         await send({"type": "http.response.body", "body": json.dumps(body).encode()})

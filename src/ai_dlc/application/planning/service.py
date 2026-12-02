@@ -24,8 +24,11 @@ class PlanRepository(Protocol):
         """Atomic insert; identical owner/request submissions return original, others conflict."""
         ...
 
-    def get(self, plan_id: str) -> TaskPlan:
-        """Load and revalidate an accepted plan or raise PlanError."""
+    def get(self, plan_id: str, *, initiative_id: str | None = None) -> TaskPlan:
+        """Load and revalidate an accepted plan or raise PlanError.
+
+        PlanningService always passes ``initiative_id``; initiative-keyed storage requires it.
+        """
         ...
 
 
@@ -101,7 +104,15 @@ class PlanningService:
         """
         if not isinstance(plan_id, str):
             raise PlanError("plan_not_found")
-        plan = self.repository.get(plan_id)
+        # Membership of the *requested* initiative is established before anything is read, so
+        # the answer does not depend on how a storage adapter partitions its records.
+        try:
+            self.contexts.resolve(
+                AuthenticatedRuntimeSelection(principal, initiative_id, "runtime", plan_id)
+            )
+        except Exception:
+            raise PlanError("authorization_failed") from None
+        plan = self.repository.get(plan_id, initiative_id=initiative_id)
         if (plan.initiative_id, plan.principal_id, plan.identity_provider) != (
             initiative_id,
             principal.subject_id,

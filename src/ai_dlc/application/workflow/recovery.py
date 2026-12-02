@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 
 from ai_dlc.application.agent_harness import ExecutionError, ExecutionStatus, Invocation
 from ai_dlc.application.gateway.context import AuthenticatedRuntimeSelection
+from ai_dlc.application.observability.ids import attempt_span_id
 from ai_dlc.application.orchestrator.service import (
     DispatchLineage,
     DispatchTrackingError,
@@ -25,6 +26,12 @@ from ai_dlc.application.workflow.recovery_models import (
     StartExecution,
 )
 from ai_dlc.application.workflow.recovery_ports import ExecutionRepository
+from ai_dlc.application.workflow.recovery_rules import (
+    backoff_seconds,
+    effective_deadline,
+    effective_max_attempts,
+    retry_decision,
+)
 
 
 class RecoveryService:
@@ -38,17 +45,38 @@ class RecoveryService:
         clock=lambda: datetime.now(UTC),
         lease_seconds=10,
         poll_seconds=0.1,
+        observer=None,
     ):
         if not 0 < poll_seconds <= lease_seconds / 3 or not 0 < lease_seconds <= 60:
             raise ValueError("bounded polling must be shorter than lease")
         self.planning, self.orchestrator, self.repository = planning, orchestrator, repository
         self.policy = policy or RetryPolicy()
         self.clock, self.lease_seconds, self.poll_seconds = clock, lease_seconds, poll_seconds
+        # Optional observers of *committed* transitions (tracing, metrics). They are told
+        # after the write and can never change or fail it.
+        self.observers = (
+            tuple(observer)
+            if isinstance(observer, list | tuple)
+            else ((observer,) if observer is not None else ())
+        )
+
+    observer_failures = 0
+
+    def _notify(self, event: str, *args) -> None:
+        for observer in self.observers:
+            handler = getattr(observer, event, None)
+            if handler is None:
+                continue
+            try:
+                handler(*args)
+            except Exception:
+                # Telemetry must not affect execution, but a broken observer stays visible.
+                self.observer_failures += 1
 
     def start(self, request: StartExecution, principal):
         plan = self.planning.load_for_execution(request.plan_id, request.initiative_id, principal)
         now, execution_id = self.clock(), uuid4().hex
-        return self.repository.create(
+        record = self.repository.create(
             ExecutionRecord(
                 execution_id=execution_id,
                 plan_id=plan.plan_id,
@@ -72,9 +100,22 @@ class RecoveryService:
                 ),
             )
         )
+        # An idempotent repeat returns the earlier execution: reported as not newly created.
+        self._notify("execution_admitted", record, record.execution_id == execution_id)
+        return record
 
     def status(self, request: ExecutionRequest, principal):
-        record = self.repository.get(request.execution_id)
+        # Membership of the requested initiative first: a caller outside it learns nothing,
+        # whichever way the storage adapter partitions executions.
+        try:
+            self.planning.contexts.resolve(
+                AuthenticatedRuntimeSelection(
+                    principal, request.initiative_id, "runtime", request.execution_id
+                )
+            )
+        except Exception:
+            raise PlanError("authorization_failed") from None
+        record = self.repository.get(request.execution_id, initiative_id=request.initiative_id)
         if (record.initiative_id, record.principal_id, record.provider) != (
             request.initiative_id,
             principal.subject_id,
@@ -92,8 +133,12 @@ class RecoveryService:
         return record
 
     async def cancel(self, request, principal):
-        self.status(request, principal)
-        self.repository.cancel(request.execution_id, self.clock())
+        before = self.status(request, principal)
+        after = self.repository.cancel(
+            request.execution_id, self.clock(), initiative_id=request.initiative_id
+        )
+        if after is not None:
+            self._notify("execution_cancel_requested", before, after)
         # A live worker observes intent via its bounded persisted-state monitor.
         try:
             return await self.resume(request, principal)
@@ -105,7 +150,7 @@ class RecoveryService:
     def _save(self, record, token):
         # Only the lease holder writes results. Concurrent cancel/heartbeat updates merge intent.
         for _ in range(4):
-            current = self.repository.get(record.execution_id)
+            current = self.repository.get(record.execution_id, initiative_id=record.initiative_id)
             if current.claim_token != token or current.lease_until <= self.clock():
                 raise PlanError("execution_conflict")
             merged = record.model_copy(
@@ -121,10 +166,13 @@ class RecoveryService:
             if merged.cancel_requested and merged.state == "succeeded":
                 merged = merged.model_copy(update={"cancellation": "completed"})
             try:
-                return self.repository.save(merged, token, self.clock())
+                saved = self.repository.save(merged, token, self.clock())
             except PlanError as error:
                 if error.code != "execution_conflict":
                     raise
+                continue
+            self._notify("execution_saved", current, saved)
+            return saved
         raise PlanError("execution_conflict")
 
     async def resume(self, request: ExecutionRequest, principal):
@@ -133,7 +181,7 @@ class RecoveryService:
             return record
         # Cancellation remains available to owners whose capability grants were revoked.
         if record.cancel_requested:
-            plan = self.planning.repository.get(record.plan_id)
+            plan = self.planning.repository.get(record.plan_id, initiative_id=record.initiative_id)
         else:
             plan = self.planning.load_for_execution(record.plan_id, record.initiative_id, principal)
         from ai_dlc.application.planning.models import order_steps
@@ -143,14 +191,21 @@ class RecoveryService:
         if [s.step_id for s in record.steps] != [s.step_id for s in plan.steps]:
             raise PlanError("execution_conflict")
         token = uuid4().hex
-        record = self.repository.claim(record.execution_id, token, self.clock(), self.lease_seconds)
-        record = self._save(record.model_copy(update={"state": "active"}), token)
-        deadline = min(
-            record.deadline, record.created_at + timedelta(seconds=self.policy.execution_seconds)
+        record = self.repository.claim(
+            record.execution_id,
+            token,
+            self.clock(),
+            self.lease_seconds,
+            initiative_id=record.initiative_id,
         )
+        record = self._save(record.model_copy(update={"state": "active"}), token)
+        deadline = effective_deadline(record, self.policy)
+        max_delegations = min(plan.limits.max_delegations, self.planning.limits.max_delegations)
         try:
             for index, step in enumerate(plan.steps):
-                current = self.repository.get(record.execution_id)
+                current = self.repository.get(
+                    record.execution_id, initiative_id=record.initiative_id
+                )
                 record = record.model_copy(update={"cancel_requested": current.cancel_requested})
                 item = record.steps[index]
                 if item.state in {"succeeded", "cancelled"}:
@@ -188,24 +243,19 @@ class RecoveryService:
                     )
                     continue
                 if item.state == "failed":
-                    last = item.attempts[-1] if item.attempts else None
-                    if not last or not last.retry_eligible or self.clock() < last.retry_at:
-                        continue
-                    if (
-                        item.result
-                        and item.result.error
-                        and item.result.error.code == "remote_execution_failed"
-                        and step.capability.value not in self.policy.retry_safe_capabilities
-                    ):
-                        continue
-                    current_backoff = min(
-                        300,
-                        max(record.policy.backoff_seconds, self.policy.backoff_seconds)
-                        * 2 ** (last.number - 1),
+                    # The same rule the task projection uses to report "waiting for retry".
+                    decision = retry_decision(
+                        record,
+                        item,
+                        now=self.clock(),
+                        policy=self.policy,
+                        max_delegations=max_delegations,
+                        capability=step.capability.value,
                     )
-                    if self.clock() < last.finished_at + timedelta(seconds=current_backoff):
+                    # An exhausted delegation budget is recorded on the step below.
+                    if decision not in {"ready", "delegation_budget_exceeded"}:
                         continue
-                if len(item.attempts) >= min(record.policy.max_attempts, self.policy.max_attempts):
+                if len(item.attempts) >= effective_max_attempts(record, self.policy):
                     continue
                 previous = {s.step_id: s for s in record.steps}
                 blocked = tuple(
@@ -224,9 +274,7 @@ class RecoveryService:
                         token,
                     )
                     continue
-                if sum(len(s.attempts) for s in record.steps) >= min(
-                    plan.limits.max_delegations, self.planning.limits.max_delegations
-                ):
+                if sum(len(s.attempts) for s in record.steps) >= max_delegations:
                     record = self._set(
                         record,
                         index,
@@ -281,12 +329,23 @@ class RecoveryService:
                     if record.cancel_requested:
                         raise PlanError("execution_cancelled")
 
-                async def monitor(execution_id=record.execution_id, attempt=attempt, stop=stop):
+                async def monitor(
+                    execution_id=record.execution_id,
+                    initiative_id=record.initiative_id,
+                    attempt=attempt,
+                    stop=stop,
+                ):
                     while True:
-                        current = self.repository.get(execution_id)
+                        current = self.repository.get(execution_id, initiative_id=initiative_id)
                         if current.cancel_requested or self.clock() >= attempt.deadline:
                             stop.set()
-                        self.repository.claim(execution_id, token, self.clock(), self.lease_seconds)
+                        self.repository.claim(
+                            execution_id,
+                            token,
+                            self.clock(),
+                            self.lease_seconds,
+                            initiative_id=initiative_id,
+                        )
                         await asyncio.sleep(self.poll_seconds)
 
                 call = asyncio.create_task(
@@ -364,6 +423,10 @@ class RecoveryService:
 
     def _lineage(self, record, item):
         return DispatchLineage(
+            # The attempt span this call belongs to; derived from persisted identifiers.
+            parent_span_id=attempt_span_id(record.trace_id, item.task_id, item.attempts[-1].number)
+            if item.attempts
+            else None,
             request_id=record.request_id,
             correlation_id=record.correlation_id,
             trace_id=record.trace_id,
@@ -437,7 +500,7 @@ class RecoveryService:
         retry = (
             state == "failed"
             and safe
-            and len(item.attempts) < min(record.policy.max_attempts, self.policy.max_attempts)
+            and len(item.attempts) < effective_max_attempts(record, self.policy)
         )
         attempt = attempt.model_copy(
             update={
@@ -446,13 +509,7 @@ class RecoveryService:
                 "remote_task_id": remote,
                 "retry_eligible": retry,
                 "retry_at": self.clock()
-                + timedelta(
-                    seconds=min(
-                        300,
-                        max(record.policy.backoff_seconds, self.policy.backoff_seconds)
-                        * 2 ** (attempt.number - 1),
-                    )
-                )
+                + timedelta(seconds=backoff_seconds(record, self.policy, attempt.number))
                 if retry
                 else None,
             }

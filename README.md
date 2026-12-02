@@ -129,3 +129,42 @@ failure behavior in the full CI test suite.
 [Integration contract tests](docs/testing/integration-contract-tests.md)
 exercise the shared enterprise trust/error contract, Gateway correlation and IaC,
 and local-workspace commit handoffs without production or network dependencies.
+
+## Workspace, state and observability
+
+[Operational state model](docs/architecture/operational-state-model.md)
+defines the workspace, session, task, plan, execution, artifact and audit
+entities, their access patterns, and the single DynamoDB table
+([generated definition](infrastructure/dynamodb/README.md)) that stores them.
+Every key is initiative scoped.
+
+[Workspace persistence service](docs/architecture/workspace-persistence.md)
+defines the authorized workspace, session and task-history operations, their
+conditional-write and pagination rules, and the DynamoDB adapter with an
+injected client.
+
+[Durable task execution state](docs/architecture/durable-task-execution.md)
+moves the AIDLC-57 execution contracts onto shared DynamoDB state, offloads
+large step payloads to S3, and links workspace tasks to plans and executions.
+
+The [artifact and evidence registry](docs/architecture/artifact-registry.md)
+keeps immutable artifact metadata, provenance and lineage in DynamoDB and
+canonical bodies in S3, resolved only through Resource Bindings.
+
+[Distributed tracing and correlation](docs/architecture/tracing.md) describes
+the identifiers, span sources, redaction rules, structured logs and the
+UI-facing `task.trace` contract.
+
+[Platform metrics](docs/architecture/platform-metrics.md) lists the metric
+catalog, the platform/dependency failure classification, the authorization
+boundary, and the generated (not deployed) CloudWatch dashboard and alarm
+definitions in `infrastructure/observability/`.
+
+[Audit trail](docs/architecture/audit-trail.md) describes the append-only audit
+events committed with workspace, task, execution and artifact changes, the
+redaction policy, and the storage controls a deployment still has to provide.
+
+[Knowledge topology](docs/architecture/knowledge-topology.md) is the design for
+pgvector layouts behind Resource Bindings, the chunk metadata model and the
+retrieval port. It is a design with a tested logical contract; no PostgreSQL
+adapter or instance exists.

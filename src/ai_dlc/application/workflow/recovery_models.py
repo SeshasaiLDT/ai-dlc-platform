@@ -108,3 +108,14 @@ class ExecutionRecord(ContractModel):
             ):
                 raise ValueError("successful steps require persisted successful results")
         return self
+
+
+def public_execution(record: ExecutionRecord) -> dict:
+    """Persisted state as returned to callers: no fencing token and no endpoint addresses."""
+    return record.model_dump(
+        mode="json",
+        exclude={
+            "claim_token": True,
+            "steps": {"__all__": {"attempts": {"__all__": {"endpoint": True}}}},
+        },
+    )
