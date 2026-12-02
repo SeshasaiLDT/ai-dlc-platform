@@ -15,6 +15,14 @@ from ai_dlc.adapters.s3.objects import S3ExecutionPayloadStore
 from ai_dlc.adapters.workflow.dynamodb import DynamoDbExecutionRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
 from ai_dlc.application.artifacts.service import ArtifactService
+from ai_dlc.application.observability.metrics import (
+    ExecutionMetricsObserver,
+    InMemoryMetricSink,
+    Metrics,
+    PlatformCollector,
+    SpanMetricsSink,
+)
+from ai_dlc.application.observability.metrics_query import MetricsQueryService
 from ai_dlc.application.observability.trace_query import TraceQueryService
 from ai_dlc.application.observability.tracing import ExecutionTraceObserver, Tracer
 from ai_dlc.application.planning import PlanningService
@@ -32,6 +40,9 @@ class OperationalState:
     artifacts: ArtifactService | None = None
     tracer: Tracer | None = None
     traces: TraceQueryService | None = None
+    metrics: Metrics | None = None
+    metric_queries: MetricsQueryService | None = None
+    collector: PlatformCollector | None = None
 
 
 def build_operational_state(
@@ -48,6 +59,9 @@ def build_operational_state(
     bindings=None,
     artifact_buckets=None,
     span_sinks=(),
+    metric_sinks=(),
+    agent_repository=None,
+    metric_initiatives=(),
     retry_policy=None,
     plan_limits=None,
     environment: str = "runtime",
@@ -63,7 +77,16 @@ def build_operational_state(
     # Spans go to the trace store (for the workspace trace view) and to any extra sinks,
     # for example SpanLogSink for structured logs or an exporter to a tracing backend.
     trace_store = DynamoDbTraceStore(dynamodb_client, table_name)
-    tracer = Tracer(trace_store, *span_sinks, clock=clock)
+    # Metrics are aggregated in process for the initiative view and sent to any extra
+    # sinks, for example EmfMetricSink for CloudWatch.
+    aggregate = InMemoryMetricSink()
+    metrics = Metrics(aggregate, *metric_sinks, clock=clock)
+    tracer = Tracer(trace_store, SpanMetricsSink(metrics), *span_sinks, clock=clock)
+    # Call `collector.collect()` on a schedule to publish the point-in-time gauges.
+    collector = PlatformCollector(
+        metrics, agents=agent_repository, approvals=approvals, initiatives=metric_initiatives
+    )
+    collector.sources.update(spans=lambda: tracer.dropped, metrics=lambda: metrics.dropped)
     workspaces = WorkspaceService(
         contexts,
         authorization,
@@ -88,7 +111,14 @@ def build_operational_state(
         )
 
     if registry is None or orchestrator is None or s3_client is None or not payload_bucket:
-        return OperationalState(workspaces=workspaces, artifacts=artifacts(), tracer=tracer)
+        return OperationalState(
+            workspaces=workspaces,
+            artifacts=artifacts(),
+            tracer=tracer,
+            metrics=metrics,
+            metric_queries=MetricsQueryService(workspaces, aggregate),
+            collector=collector,
+        )
     planning = PlanningService(
         registry,
         contexts,
@@ -106,8 +136,9 @@ def build_operational_state(
         policy=retry_policy,
         clock=clock,
         poll_seconds=poll_seconds,
-        observer=[ExecutionTraceObserver(tracer)],
+        observer=[ExecutionTraceObserver(tracer), ExecutionMetricsObserver(metrics)],
     )
+    collector.sources["observers"] = lambda: recovery.observer_failures
     # Dispatch spans come from the orchestrator the deployment built; give it the tracer
     # unless it was constructed with one.
     if getattr(orchestrator, "tracer", None) is None:
@@ -120,4 +151,7 @@ def build_operational_state(
         artifacts=artifacts(recovery),
         tracer=tracer,
         traces=TraceQueryService(workspaces, recovery, trace_store),
+        metrics=metrics,
+        metric_queries=MetricsQueryService(workspaces, aggregate),
+        collector=collector,
     )

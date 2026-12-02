@@ -1,0 +1,582 @@
+{
+  "widgets": [
+    {
+      "type": "text",
+      "x": 0,
+      "y": 0,
+      "width": 24,
+      "height": 2,
+      "properties": {
+        "markdown": "## Task outcomes"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 2,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Executions finished by outcome",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,outcome} MetricName=\"task.executions.finished\"', 'Sum', 300)",
+            "label": "task.executions.finished"
+          }
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 2,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Execution duration p50 / p95 (succeeded)",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          [
+            "AIDLC/Platform",
+            "task.execution.duration_ms",
+            "outcome",
+            "succeeded",
+            {
+              "stat": "p50",
+              "label": "p50"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "task.execution.duration_ms",
+            "outcome",
+            "succeeded",
+            {
+              "stat": "p95",
+              "label": "p95"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "text",
+      "x": 0,
+      "y": 8,
+      "width": 24,
+      "height": 2,
+      "properties": {
+        "markdown": "## Failures: platform vs downstream dependency\n`failure_domain=platform` is ours to fix (storage, configuration, internal). `dependency` is a remote agent, tool or model. `caller` is a rejected request."
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 10,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "PLATFORM failures by source",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "api",
+            "failure_domain",
+            "platform",
+            {
+              "stat": "Sum",
+              "label": "api"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "step",
+            "failure_domain",
+            "platform",
+            {
+              "stat": "Sum",
+              "label": "step"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "a2a",
+            "failure_domain",
+            "platform",
+            {
+              "stat": "Sum",
+              "label": "a2a"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "tool",
+            "failure_domain",
+            "platform",
+            {
+              "stat": "Sum",
+              "label": "tool"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "model",
+            "failure_domain",
+            "platform",
+            {
+              "stat": "Sum",
+              "label": "model"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "gateway",
+            "failure_domain",
+            "platform",
+            {
+              "stat": "Sum",
+              "label": "gateway"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 10,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "DEPENDENCY failures by source",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "step",
+            "failure_domain",
+            "dependency",
+            {
+              "stat": "Sum",
+              "label": "step"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "a2a",
+            "failure_domain",
+            "dependency",
+            {
+              "stat": "Sum",
+              "label": "a2a"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "tool",
+            "failure_domain",
+            "dependency",
+            {
+              "stat": "Sum",
+              "label": "tool"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "model",
+            "failure_domain",
+            "dependency",
+            {
+              "stat": "Sum",
+              "label": "model"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "failures",
+            "source",
+            "gateway",
+            "failure_domain",
+            "dependency",
+            {
+              "stat": "Sum",
+              "label": "gateway"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 16,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Platform failures by capability and API operation",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"platform\"', 'Sum', 300)",
+            "label": "step.attempts"
+          },
+          {
+            "expression": "SEARCH('{AIDLC/Platform,operation,status_class,failure_domain} MetricName=\"api.requests\" failure_domain=\"platform\"', 'Sum', 300)",
+            "label": "api.requests"
+          }
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 16,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Dependency failures by capability, tool and model role",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"dependency\"', 'Sum', 300)",
+            "label": "step.attempts"
+          },
+          {
+            "expression": "SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\"tool.invocations\" failure_domain=\"dependency\"', 'Sum', 300)",
+            "label": "tool.invocations"
+          },
+          {
+            "expression": "SEARCH('{AIDLC/Platform,model_role,outcome,failure_domain} MetricName=\"model.calls\" failure_domain=\"dependency\"', 'Sum', 300)",
+            "label": "model.calls"
+          }
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 22,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Uncertain executions and reconciliations",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          [
+            "AIDLC/Platform",
+            "task.executions.uncertain",
+            {
+              "stat": "Sum",
+              "label": "task.executions.uncertain"
+            }
+          ],
+          {
+            "expression": "SEARCH('{AIDLC/Platform,capability,outcome} MetricName=\"step.reconciliations\"', 'Sum', 300)",
+            "label": "step.reconciliations"
+          }
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 22,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Unclassified failures (classify these)",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"unclassified\"', 'Sum', 300)",
+            "label": "step.attempts"
+          },
+          {
+            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"a2a.dispatches\" failure_domain=\"unclassified\"', 'Sum', 300)",
+            "label": "a2a.dispatches"
+          }
+        ]
+      }
+    },
+    {
+      "type": "text",
+      "x": 0,
+      "y": 28,
+      "width": 24,
+      "height": 2,
+      "properties": {
+        "markdown": "## Latency"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 30,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "A2A dispatch p95 by capability",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,capability} MetricName=\"a2a.dispatch.duration_ms\"', 'p95', 300)",
+            "label": "a2a.dispatch.duration_ms"
+          }
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 30,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Tool and model call p95",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,tool} MetricName=\"tool.duration_ms\"', 'p95', 300)",
+            "label": "tool.duration_ms"
+          },
+          {
+            "expression": "SEARCH('{AIDLC/Platform,model_role} MetricName=\"model.call.duration_ms\"', 'p95', 300)",
+            "label": "model.call.duration_ms"
+          }
+        ]
+      }
+    },
+    {
+      "type": "text",
+      "x": 0,
+      "y": 36,
+      "width": 24,
+      "height": 2,
+      "properties": {
+        "markdown": "## Model usage and cost indicators"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 38,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Tokens",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          [
+            "AIDLC/Platform",
+            "model.tokens.input",
+            {
+              "stat": "Sum",
+              "label": "input"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "model.tokens.output",
+            {
+              "stat": "Sum",
+              "label": "output"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 38,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Recorded cost and budget blocks",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          [
+            "AIDLC/Platform",
+            "model.cost.recorded",
+            {
+              "stat": "Sum",
+              "label": "recorded cost"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "model.budget.exhausted",
+            {
+              "stat": "Sum",
+              "label": "budget blocks"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "model.quota.exhausted",
+            {
+              "stat": "Sum",
+              "label": "quota blocks"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "model.accounting.unknown",
+            {
+              "stat": "Sum",
+              "label": "unknown accounting"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "text",
+      "x": 0,
+      "y": 44,
+      "width": 24,
+      "height": 2,
+      "properties": {
+        "markdown": "## Agents, tools and approvals"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 46,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Ready agents per capability",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,capability} MetricName=\"capability.agents.ready\"', 'Minimum', 300)",
+            "label": "capability.agents.ready"
+          }
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 46,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Gateway tool calls by outcome",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\"gateway.tool.calls\"', 'Sum', 300)",
+            "label": "gateway.tool.calls"
+          }
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0,
+      "y": 52,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Approval wait p50 / p95 (approved)",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          [
+            "AIDLC/Platform",
+            "approval.wait_ms",
+            "outcome",
+            "approved",
+            {
+              "stat": "p50",
+              "label": "p50"
+            }
+          ],
+          [
+            "AIDLC/Platform",
+            "approval.wait_ms",
+            "outcome",
+            "approved",
+            {
+              "stat": "p95",
+              "label": "p95"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12,
+      "y": 52,
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Telemetry dropped",
+        "view": "timeSeries",
+        "region": "${AWS::Region}",
+        "period": 300,
+        "metrics": [
+          {
+            "expression": "SEARCH('{AIDLC/Platform,source} MetricName=\"telemetry.dropped\"', 'Maximum', 300)",
+            "label": "telemetry.dropped"
+          }
+        ]
+      }
+    }
+  ]
+}

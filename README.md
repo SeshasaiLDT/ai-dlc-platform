@@ -154,3 +154,8 @@ canonical bodies in S3, resolved only through Resource Bindings.
 [Distributed tracing and correlation](docs/architecture/tracing.md) describes
 the identifiers, span sources, redaction rules, structured logs and the
 UI-facing `task.trace` contract.
+
+[Platform metrics](docs/architecture/platform-metrics.md) lists the metric
+catalog, the platform/dependency failure classification, the authorization
+boundary, and the generated (not deployed) CloudWatch dashboard and alarm
+definitions in `infrastructure/observability/`.

@@ -67,6 +67,7 @@ class Dependencies:
     tasks: object | None = None
     artifacts: object | None = None
     traces: object | None = None
+    metrics: object | None = None
     # Optional Tracer: one `api.request` span per authenticated invocation.
     tracer: object | None = None
 

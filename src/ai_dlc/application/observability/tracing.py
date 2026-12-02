@@ -24,6 +24,7 @@ from ai_dlc.application.agent_harness.models import (
 )
 
 from .ids import attempt_span_id, execution_span_id, span_id
+from .transitions import step_transitions
 
 SpanKind = Literal["api", "execution", "step", "a2a", "tool", "model", "event"]
 SpanStatus = Literal["ok", "error", "uncertain", "cancelled"]
@@ -322,24 +323,12 @@ class ExecutionTraceObserver:
             )
 
     def _steps(self, before, after, parent: str) -> None:
-        for old, new in zip(before.steps, after.steps, strict=False):
-            if old == new:
-                continue
+        for kind, new, last in step_transitions(before, after):
             common = {**self._common(after), "task_id": new.task_id}
             result = new.result
             code = result.error.code if result is not None and result.error else None
             capability = result.capability.value if result is not None else None
-            last = new.attempts[-1] if new.attempts else None
-            prior = (
-                old.attempts[len(new.attempts) - 1]
-                if last is not None and len(old.attempts) >= len(new.attempts)
-                else None
-            )
-            if (
-                last is not None
-                and last.outcome != "active"
-                and (prior is None or prior.outcome == "active")
-            ):
+            if kind == "attempt":
                 self.tracer.emit(
                     **common,
                     span_id=attempt_span_id(after.trace_id, new.task_id, last.number),
@@ -361,7 +350,7 @@ class ExecutionTraceObserver:
                         "retry_eligible": last.retry_eligible,
                     },
                 )
-            elif last is not None and prior is not None and prior.outcome != last.outcome:
+            elif kind == "reconcile":
                 # An uncertain attempt whose real outcome was learned from the remote task.
                 at = last.finished_at or after.updated_at
                 self.tracer.emit(
@@ -381,7 +370,7 @@ class ExecutionTraceObserver:
                         "remote_task_id": last.remote_task_id,
                     },
                 )
-            elif new.state != old.state and new.state in {"blocked", "failed", "cancelled"}:
+            else:
                 # Decided without a dispatch: dependency failure, deadline, budget, cancel.
                 self.tracer.emit(
                     **common,
