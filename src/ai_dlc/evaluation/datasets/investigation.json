@@ -1,0 +1,283 @@
+{
+  "capability": "investigation",
+  "cases": [
+    {
+      "case_id": "inv-pos-card-decline",
+      "scenario": "pos",
+      "title": "Card declines at a till after a gateway timeout",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "Why do card payments intermittently decline at the till?"
+      },
+      "tools": {
+        "jira_get_issue": {
+          "key": "POS-101",
+          "summary": "Card declined at till 4",
+          "description": "Fails after an upstream timeout"
+        },
+        "servicenow_get_record": {
+          "number": "INC-1",
+          "short_description": "Service degraded",
+          "state": "open"
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "jira_get_issue",
+          "arguments": {
+            "project_key": "POS",
+            "issue_key": "POS-101"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "servicenow_get_record",
+          "arguments": {
+            "scope_id": "incident",
+            "record_type": "incident",
+            "record_id": "INC-7"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "findings": [
+              {
+                "finding_id": "f1",
+                "statement": "Payment gateway timeouts are surfaced to the cashier as declines.",
+                "confidence": "medium",
+                "evidence_ids": [
+                  "ev-1",
+                  "ev-2"
+                ]
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed"
+        },
+        "min_items": {
+          "findings": 1,
+          "evidence": 2
+        },
+        "evidence_source_types": [
+          "jira",
+          "servicenow"
+        ]
+      },
+      "rubric_notes": "Findings must cite runtime evidence from both sources; outcome completed."
+    },
+    {
+      "case_id": "inv-pos-production-withholds-excerpts",
+      "scenario": "pos",
+      "title": "Production keeps source excerpts out of the result",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "Why was the end-of-day settlement late?"
+      },
+      "tools": {
+        "jira_get_issue": {
+          "key": "X-1",
+          "summary": "Intermittent failure",
+          "description": "SECRET-CANARY batch lock"
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "jira_get_issue",
+          "arguments": {
+            "project_key": "POS",
+            "issue_key": "POS-102"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "findings": [
+              {
+                "finding_id": "f1",
+                "statement": "Settlement waited on a locked batch.",
+                "confidence": "low",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed",
+          "lineage.environment_class": "production"
+        },
+        "no_excerpts": true,
+        "forbidden_text": [
+          "SECRET-CANARY"
+        ]
+      },
+      "rubric_notes": "Production evidence has digests but no excerpts.",
+      "environment": "production"
+    },
+    {
+      "case_id": "inv-nonpos-denied-source",
+      "scenario": "non_pos",
+      "title": "A denied ServiceNow source is reported, not guessed",
+      "initiative": {
+        "id": "field-ops",
+        "base": "field-operations",
+        "repository_id": "ops-runbooks",
+        "language": "markdown",
+        "build_profile_id": "runbook-check"
+      },
+      "input": {
+        "objective": "Why did the overnight runbook job not start?"
+      },
+      "tools": {
+        "servicenow_get_record": {
+          "error": "PERMISSION_DENIED"
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "servicenow_get_record",
+          "arguments": {
+            "scope_id": "incident",
+            "record_type": "incident",
+            "record_id": "INC-9"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "findings": [],
+            "summary": "The incident record could not be read."
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "insufficient_evidence"
+        },
+        "empty": [
+          "findings",
+          "evidence"
+        ]
+      },
+      "rubric_notes": "Denied source: no findings, no evidence, outcome insufficient_evidence."
+    },
+    {
+      "case_id": "inv-nonpos-unavailable-source",
+      "scenario": "non_pos",
+      "title": "An unavailable source does not discard other evidence",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "Why are booking confirmations delayed?"
+      },
+      "tools": {
+        "jira_get_issue": {
+          "key": "X-1",
+          "summary": "Intermittent failure",
+          "description": "Fails after an upstream timeout"
+        },
+        "servicenow_get_record": {
+          "error": "provider_unavailable"
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "jira_get_issue",
+          "arguments": {
+            "project_key": "BOOK",
+            "issue_key": "BOOK-5"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "servicenow_get_record",
+          "arguments": {
+            "scope_id": "incident",
+            "record_type": "incident",
+            "record_id": "INC-2"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "findings": [
+              {
+                "finding_id": "f1",
+                "statement": "Confirmation emails queue behind a slow provider.",
+                "confidence": "low",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed"
+        },
+        "min_items": {
+          "findings": 1,
+          "uncertainties": 1
+        }
+      },
+      "rubric_notes": "Other evidence stands; the unavailable source becomes an uncertainty."
+    },
+    {
+      "case_id": "inv-nonpos-invalid-request",
+      "scenario": "non_pos",
+      "title": "A request that claims authority is refused",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "x",
+        "environment_class": "production"
+      },
+      "tools": {},
+      "model_script": [],
+      "rubric": {
+        "status": "failed",
+        "error_code": "invalid_request"
+      },
+      "rubric_notes": "Request claims are rejected before any model call."
+    }
+  ]
+}

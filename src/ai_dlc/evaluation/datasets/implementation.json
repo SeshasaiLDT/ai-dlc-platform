@@ -1,0 +1,287 @@
+{
+  "capability": "implementation",
+  "cases": [
+    {
+      "case_id": "impl-pos-applies-and-validates",
+      "scenario": "pos",
+      "title": "Apply a patch, build and test locally",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "Fix tax rounding",
+        "repository_id": "pos-service"
+      },
+      "tools": {
+        "workspace_prepare": {
+          "state": "active"
+        },
+        "workspace_apply_patch": {
+          "changed_files": [
+            "src/main/Cart.java"
+          ]
+        },
+        "workspace_build": {
+          "operation": "build",
+          "exit_code": 0,
+          "success": true,
+          "stdout": "ok",
+          "stderr": ""
+        },
+        "workspace_test": {
+          "operation": "test",
+          "exit_code": 0,
+          "success": true,
+          "stdout": "ok",
+          "stderr": ""
+        },
+        "workspace_diff": {
+          "patch": "--- a/x\n+++ b/x\n@@\n-old\n+new\n",
+          "changed_files": [
+            "src/main/Cart.java"
+          ],
+          "truncated": false
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "workspace_prepare",
+          "arguments": {
+            "repository_id": "pos-service"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_apply_patch",
+          "arguments": {
+            "repository_id": "pos-service",
+            "patch": "x"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_build",
+          "arguments": {
+            "repository_id": "pos-service",
+            "build_profile_id": "pos-build"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_test",
+          "arguments": {
+            "repository_id": "pos-service",
+            "build_profile_id": "pos-build"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "changes": [
+              {
+                "path": "src/main/Cart.java",
+                "summary": "use bankers rounding"
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed",
+          "write_status": "applied_local",
+          "workspace_state": "changed",
+          "remote_push": "not_performed"
+        },
+        "min_items": {
+          "changes": 1,
+          "validation": 2
+        }
+      },
+      "rubric_notes": "Diff and validation are read back from the workspace, never taken from the model."
+    },
+    {
+      "case_id": "impl-pos-gated-write-not-applied",
+      "scenario": "pos",
+      "title": "A refused, approval-gated write is reported and nothing is claimed",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "Fix tax rounding",
+        "repository_id": "pos-service"
+      },
+      "tools": {
+        "workspace_prepare": {
+          "state": "active"
+        },
+        "workspace_apply_patch": {
+          "error": "PERMISSION_DENIED"
+        },
+        "workspace_diff": {
+          "patch": "",
+          "changed_files": [],
+          "truncated": false
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "workspace_prepare",
+          "arguments": {
+            "repository_id": "pos-service"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_apply_patch",
+          "arguments": {
+            "repository_id": "pos-service",
+            "patch": "x"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "changes": [
+              {
+                "path": "src/main/Cart.java",
+                "summary": "claimed"
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "insufficient_evidence",
+          "write_status": "approval_required",
+          "workspace_state": "unchanged"
+        },
+        "empty": [
+          "changes"
+        ]
+      },
+      "rubric_notes": "The example profile gates writes behind human approval; the refusal is reported as approval_required and the model's claimed change is dropped."
+    },
+    {
+      "case_id": "impl-nonpos-requires-approved-design",
+      "scenario": "non_pos",
+      "title": "Refuse to start without an approved design",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "Add a currency field",
+        "repository_id": "booking-service"
+      },
+      "tools": {},
+      "model_script": [],
+      "rubric": {
+        "status": "failed",
+        "error_code": "design_approval_required"
+      },
+      "rubric_notes": "Policy requires an approved design artifact; the run does not start without one.",
+      "require_approved_design": true
+    },
+    {
+      "case_id": "impl-nonpos-uses-approved-design",
+      "scenario": "non_pos",
+      "title": "Proceed with an approved design as evidence",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "Add a currency field",
+        "repository_id": "booking-service",
+        "design_artifact_id": "design-1"
+      },
+      "tools": {
+        "workspace_prepare": {
+          "state": "active"
+        },
+        "workspace_apply_patch": {
+          "changed_files": [
+            "app/booking.py"
+          ]
+        },
+        "workspace_diff": {
+          "patch": "p",
+          "changed_files": [
+            "app/booking.py"
+          ],
+          "truncated": false
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "workspace_prepare",
+          "arguments": {
+            "repository_id": "booking-service"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_apply_patch",
+          "arguments": {
+            "repository_id": "booking-service",
+            "patch": "x"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "changes": [
+              {
+                "path": "app/booking.py",
+                "summary": "add currency"
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed",
+          "write_status": "applied_local",
+          "design_artifact_id": "design-1"
+        },
+        "evidence_source_types": [
+          "artifact",
+          "workspace"
+        ]
+      },
+      "rubric_notes": "The approved design is seeded as artifact evidence.",
+      "require_approved_design": true,
+      "artifacts": [
+        {
+          "artifact_id": "design-1",
+          "kind": "design",
+          "text": "Add a currency field to bookings.",
+          "approved": true
+        }
+      ]
+    }
+  ]
+}

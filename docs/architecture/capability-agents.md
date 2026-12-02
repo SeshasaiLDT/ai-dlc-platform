@@ -210,3 +210,29 @@ approves, merges or deploys.
   `IndependentReviewService`, which re-validates provenance, independence, evidence and attempt
   limits. The deployment supplies the trusted evidence records; a rejected record leaves
   `review_record_id` empty.
+
+## Evaluation datasets (AIDLC-73)
+
+`src/ai_dlc/evaluation/` holds a versioned dataset (`datasets/manifest.json`, `dataset_version`) and
+a runner. Run it from a repository checkout:
+
+```bash
+PYTHONPATH=src python -m ai_dlc.evaluation                       # all cases
+PYTHONPATH=src python -m ai_dlc.evaluation --capability verification
+PYTHONPATH=src python -m ai_dlc.evaluation --agent-version 1.1.0 --repeat 3 \
+    --output report.json --baseline previous-report.json         # compare versions, gate regressions
+```
+
+- **Coverage.** 21 cases across Investigation, Change Impact, Code Analysis, Implementation and
+  Verification, each capability with at least one **POS** and one **non-POS** scenario. POS wording
+  lives only in dataset files, never in agent code. Non-POS cases run on other initiatives and
+  languages through configuration alone.
+- **Rubrics.** Every case carries a `rubric` (machine-checked: status, error code, field equality,
+  minimum item counts, evidence source types, per-source status, no excerpts, forbidden text) and
+  `rubric_notes` (the human description of the expected outcome).
+- **Repeatable across versions.** `--agent-version` labels a report, `--repeat` checks that repeated
+  runs agree, and `--baseline` reports regressions against an earlier report (non-zero exit).
+- **What this is not.** Model replies and tool results are scripted per case, so this is an offline
+  **contract and regression evaluation** of the agents' handling (validation, evidence, honest
+  sources, limits, verdicts, independence). It says nothing about live model quality, and it uses
+  the checked-out code under the label you give it.

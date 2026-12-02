@@ -1,0 +1,11 @@
+{
+  "dataset_version": "1.0.0",
+  "description": "Offline capability-agent contract evaluation cases. Model replies and tool results are scripted.",
+  "files": [
+    "investigation.json",
+    "change_impact.json",
+    "code_analysis.json",
+    "implementation.json",
+    "verification.json"
+  ]
+}

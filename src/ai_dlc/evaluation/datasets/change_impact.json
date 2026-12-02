@@ -1,0 +1,287 @@
+{
+  "capability": "change_impact",
+  "cases": [
+    {
+      "case_id": "ci-pos-rounding-change",
+      "scenario": "pos",
+      "title": "Change to tax rounding at the till",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "Assess the impact",
+        "change_description": "Change line-item tax rounding from half-up to bankers rounding."
+      },
+      "tools": {
+        "knowledge_search": {
+          "source": "architecture",
+          "chunks": [
+            {
+              "score": 0.9,
+              "text": "The caller retries once after a timeout.",
+              "source_class": "design",
+              "document_id": "adr-1"
+            }
+          ]
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "knowledge_search",
+          "arguments": {
+            "source": "architecture",
+            "query": "tax rounding"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "impacts": [
+              {
+                "dimension": "api",
+                "subject": "receipt API",
+                "assessment": "Receipt totals can differ by one cent.",
+                "severity": "medium",
+                "support": "supported",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              },
+              {
+                "dimension": "data",
+                "subject": "settlement batch",
+                "assessment": "Reconciliation totals may shift.",
+                "severity": "high",
+                "support": "unknown",
+                "evidence_ids": []
+              }
+            ],
+            "coverage": [
+              {
+                "dimension": "business_process",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "application",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "api",
+                "status": "assessed",
+                "reason": null
+              },
+              {
+                "dimension": "data",
+                "status": "assessed",
+                "reason": null
+              },
+              {
+                "dimension": "upstream",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "downstream",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "operational",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "documentation",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              }
+            ],
+            "missing_context": [
+              "No settlement data model supplied"
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed"
+        },
+        "min_items": {
+          "impacts": 2,
+          "coverage": 8,
+          "missing_context": 1
+        }
+      },
+      "rubric_notes": "Every dimension is stated; unknown impacts carry no citation."
+    },
+    {
+      "case_id": "ci-nonpos-no-architecture",
+      "scenario": "non_pos",
+      "title": "No architecture material means no confident conclusion",
+      "initiative": {
+        "id": "field-ops",
+        "base": "field-operations",
+        "repository_id": "ops-runbooks",
+        "language": "markdown",
+        "build_profile_id": "runbook-check"
+      },
+      "input": {
+        "objective": "Assess the impact",
+        "change_description": "Rename the escalation runbook."
+      },
+      "tools": {
+        "knowledge_search": {
+          "source": "architecture",
+          "chunks": []
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "knowledge_search",
+          "arguments": {
+            "source": "architecture",
+            "query": "escalation"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "impacts": [],
+            "coverage": [
+              {
+                "dimension": "business_process",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "application",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "api",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "data",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "upstream",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "downstream",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "operational",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              },
+              {
+                "dimension": "documentation",
+                "status": "not_assessed",
+                "reason": "No information was provided for this dimension."
+              }
+            ],
+            "missing_context": [
+              "No architecture material"
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "insufficient_evidence"
+        },
+        "empty": [
+          "impacts"
+        ],
+        "min_items": {
+          "missing_context": 1
+        }
+      },
+      "rubric_notes": "Empty source: insufficient_evidence, not a guess."
+    },
+    {
+      "case_id": "ci-nonpos-partial-on-limit",
+      "scenario": "non_pos",
+      "title": "A tool-call limit yields a partial result",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "Assess the impact",
+        "change_description": "Add a currency field.",
+        "limits": {
+          "max_tool_calls": 1
+        }
+      },
+      "tools": {
+        "knowledge_search": {
+          "source": "architecture",
+          "chunks": [
+            {
+              "score": 0.9,
+              "text": "The caller retries once after a timeout.",
+              "source_class": "design",
+              "document_id": "adr-1"
+            }
+          ]
+        },
+        "jira_get_issue": {
+          "key": "X-1",
+          "summary": "Intermittent failure",
+          "description": "Fails after an upstream timeout"
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "knowledge_search",
+          "arguments": {
+            "source": "architecture",
+            "query": "currency"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "jira_get_issue",
+          "arguments": {
+            "project_key": "BOOK",
+            "issue_key": "BOOK-1"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "partial"
+        },
+        "min_items": {
+          "evidence": 1,
+          "coverage": 8
+        }
+      },
+      "rubric_notes": "Partial keeps evidence and marks all 8 dimensions."
+    }
+  ]
+}

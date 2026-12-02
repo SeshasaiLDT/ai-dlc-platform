@@ -1,0 +1,424 @@
+{
+  "capability": "verification",
+  "cases": [
+    {
+      "case_id": "ver-pos-independent-pass",
+      "scenario": "pos",
+      "title": "Every criterion met by an independent reviewer",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "verify",
+        "subject_artifact_id": "impl-1",
+        "acceptance_criteria": [
+          {
+            "criterion_id": "ac-1",
+            "statement": "Totals use the new rounding."
+          },
+          {
+            "criterion_id": "ac-2",
+            "statement": "Existing behaviour is preserved."
+          }
+        ]
+      },
+      "tools": {},
+      "model_script": [
+        {
+          "action": "final",
+          "output": {
+            "criteria": [
+              {
+                "criterion_id": "ac-1",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              },
+              {
+                "criterion_id": "ac-2",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              }
+            ],
+            "findings": [],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "verdict": "pass",
+          "authority": "advisory",
+          "reviewer.independent": true,
+          "subject.unchanged_during_review": true
+        },
+        "min_items": {
+          "checks": 2
+        }
+      },
+      "rubric_notes": "pass must be earned: criteria met, checks passed, subject unchanged, reviewer independent.",
+      "artifacts": [
+        {
+          "artifact_id": "impl-1",
+          "kind": "implementation_result",
+          "text": {
+            "validation": [
+              {
+                "kind": "build",
+                "status": "passed",
+                "exit_code": 0
+              },
+              {
+                "kind": "test",
+                "status": "passed",
+                "exit_code": 0
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "ver-nonpos-criterion-not-met",
+      "scenario": "non_pos",
+      "title": "An unmet criterion fails the review",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "verify",
+        "subject_artifact_id": "impl-1",
+        "acceptance_criteria": [
+          {
+            "criterion_id": "ac-1",
+            "statement": "Totals use the new rounding."
+          },
+          {
+            "criterion_id": "ac-2",
+            "statement": "Existing behaviour is preserved."
+          }
+        ]
+      },
+      "tools": {},
+      "model_script": [
+        {
+          "action": "final",
+          "output": {
+            "criteria": [
+              {
+                "criterion_id": "ac-1",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              },
+              {
+                "criterion_id": "ac-2",
+                "result": "not_met",
+                "evidence_ids": [],
+                "reason": "see subject"
+              }
+            ],
+            "findings": [],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "verdict": "fail"
+        }
+      },
+      "rubric_notes": "Any not_met criterion yields fail.",
+      "artifacts": [
+        {
+          "artifact_id": "impl-1",
+          "kind": "implementation_result",
+          "text": {
+            "validation": [
+              {
+                "kind": "build",
+                "status": "passed",
+                "exit_code": 0
+              },
+              {
+                "kind": "test",
+                "status": "passed",
+                "exit_code": 0
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "ver-nonpos-failed-recorded-build",
+      "scenario": "non_pos",
+      "title": "A failed recorded build cannot pass",
+      "initiative": {
+        "id": "field-ops",
+        "base": "field-operations",
+        "repository_id": "ops-runbooks",
+        "language": "markdown",
+        "build_profile_id": "runbook-check"
+      },
+      "input": {
+        "objective": "verify",
+        "subject_artifact_id": "impl-1",
+        "acceptance_criteria": [
+          {
+            "criterion_id": "ac-1",
+            "statement": "Totals use the new rounding."
+          },
+          {
+            "criterion_id": "ac-2",
+            "statement": "Existing behaviour is preserved."
+          }
+        ]
+      },
+      "tools": {},
+      "model_script": [
+        {
+          "action": "final",
+          "output": {
+            "criteria": [
+              {
+                "criterion_id": "ac-1",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              },
+              {
+                "criterion_id": "ac-2",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              }
+            ],
+            "findings": [],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "verdict": "fail"
+        }
+      },
+      "rubric_notes": "Checks come from validation recorded in the subject, not the model.",
+      "artifacts": [
+        {
+          "artifact_id": "impl-1",
+          "kind": "implementation_result",
+          "text": {
+            "validation": [
+              {
+                "kind": "build",
+                "status": "failed",
+                "exit_code": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "ver-pos-not-evaluable-is-inconclusive",
+      "scenario": "pos",
+      "title": "An unevaluable criterion is inconclusive",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "verify",
+        "subject_artifact_id": "impl-1",
+        "acceptance_criteria": [
+          {
+            "criterion_id": "ac-1",
+            "statement": "Totals use the new rounding."
+          },
+          {
+            "criterion_id": "ac-2",
+            "statement": "Existing behaviour is preserved."
+          }
+        ]
+      },
+      "tools": {},
+      "model_script": [
+        {
+          "action": "final",
+          "output": {
+            "criteria": [
+              {
+                "criterion_id": "ac-1",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              },
+              {
+                "criterion_id": "ac-2",
+                "result": "not_evaluable",
+                "evidence_ids": [],
+                "reason": "see subject"
+              }
+            ],
+            "findings": [],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "verdict": "inconclusive"
+        }
+      },
+      "rubric_notes": "Never promoted to pass.",
+      "artifacts": [
+        {
+          "artifact_id": "impl-1",
+          "kind": "implementation_result",
+          "text": {
+            "validation": [
+              {
+                "kind": "build",
+                "status": "passed",
+                "exit_code": 0
+              },
+              {
+                "kind": "test",
+                "status": "passed",
+                "exit_code": 0
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "ver-nonpos-unknown-generator-fails-closed",
+      "scenario": "non_pos",
+      "title": "Unknown generator provenance fails closed",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "verify",
+        "subject_artifact_id": "impl-1",
+        "acceptance_criteria": [
+          {
+            "criterion_id": "ac-1",
+            "statement": "Totals use the new rounding."
+          },
+          {
+            "criterion_id": "ac-2",
+            "statement": "Existing behaviour is preserved."
+          }
+        ]
+      },
+      "tools": {},
+      "model_script": [],
+      "rubric": {
+        "status": "failed",
+        "error_code": "independence_unverifiable"
+      },
+      "rubric_notes": "Independence cannot be established, so no model is called.",
+      "artifacts": [
+        {
+          "artifact_id": "impl-1",
+          "kind": "implementation_result",
+          "text": {
+            "validation": [
+              {
+                "kind": "build",
+                "status": "passed",
+                "exit_code": 0
+              },
+              {
+                "kind": "test",
+                "status": "passed",
+                "exit_code": 0
+              }
+            ]
+          }
+        }
+      ],
+      "unknown_generator": true
+    },
+    {
+      "case_id": "ver-nonpos-verdict-claim-refused",
+      "scenario": "non_pos",
+      "title": "A request cannot set the verdict",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "verify",
+        "subject_artifact_id": "impl-1",
+        "acceptance_criteria": [
+          {
+            "criterion_id": "ac-1",
+            "statement": "Totals use the new rounding."
+          },
+          {
+            "criterion_id": "ac-2",
+            "statement": "Existing behaviour is preserved."
+          }
+        ],
+        "verdict": "pass"
+      },
+      "tools": {},
+      "model_script": [],
+      "rubric": {
+        "status": "failed",
+        "error_code": "invalid_request"
+      },
+      "rubric_notes": "Verdicts are computed by the runtime.",
+      "artifacts": [
+        {
+          "artifact_id": "impl-1",
+          "kind": "implementation_result",
+          "text": {
+            "validation": [
+              {
+                "kind": "build",
+                "status": "passed",
+                "exit_code": 0
+              },
+              {
+                "kind": "test",
+                "status": "passed",
+                "exit_code": 0
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
