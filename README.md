@@ -129,3 +129,11 @@ failure behavior in the full CI test suite.
 [Integration contract tests](docs/testing/integration-contract-tests.md)
 exercise the shared enterprise trust/error contract, Gateway correlation and IaC,
 and local-workspace commit handoffs without production or network dependencies.
+
+## Workspace, state and observability
+
+[Operational state model](docs/architecture/operational-state-model.md)
+defines the workspace, session, task, plan, execution, artifact and audit
+entities, their access patterns, and the single DynamoDB table
+([generated definition](infrastructure/dynamodb/README.md)) that stores them.
+Every key is initiative scoped.
