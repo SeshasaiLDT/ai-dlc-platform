@@ -65,6 +65,7 @@ def build_operational_state(
     span_sinks=(),
     metric_sinks=(),
     agent_repository=None,
+    readiness_policy=None,
     metric_initiatives=(),
     redaction=None,
     retry_policy=None,
@@ -88,8 +89,23 @@ def build_operational_state(
     metrics = Metrics(aggregate, *metric_sinks, clock=clock)
     tracer = Tracer(trace_store, SpanMetricsSink(metrics), *span_sinks, clock=clock)
     # Call `collector.collect()` on a schedule to publish the point-in-time gauges.
+    # Readiness gauges use the policy dispatch enforces, read on every collection: the
+    # orchestrator's `readiness_policy` (which itself defaults to the registry's), else
+    # the policy of `registry`, the AgentRegistry planning discovers through.
+    # `readiness_policy` is only for a deployment that passes neither here.
+    if readiness_policy is None and (registry is not None or orchestrator is not None):
+
+        def readiness_policy():
+            return getattr(orchestrator, "readiness_policy", None) or getattr(
+                registry, "policy", None
+            )
+
     collector = PlatformCollector(
-        metrics, agents=agent_repository, approvals=approvals, initiatives=metric_initiatives
+        metrics,
+        agents=agent_repository,
+        approvals=approvals,
+        initiatives=metric_initiatives,
+        readiness=readiness_policy,
     )
     collector.sources.update(spans=lambda: tracer.dropped, metrics=lambda: metrics.dropped)
     # State changes carry their audit event in the same DynamoDB transaction. The same

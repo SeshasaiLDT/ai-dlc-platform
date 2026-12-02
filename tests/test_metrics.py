@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import test_approval
-from support.operational import ADMIN, OUTSIDER, OWNER, TickingClock
+from support.operational import ADMIN, OUTSIDER, OWNER, TABLE, TickingClock
 from test_gateway import USER, A
 from test_planning import step
 from test_task_execution import PEER, World, run
@@ -351,30 +351,196 @@ def test_tool_model_and_gateway_usage_failures_and_cost(tmp_path, monkeypatch):
     assert "user-1" not in json.dumps(m.lines) and USER.subject_id not in json.dumps(m.lines)
 
 
-def test_agent_health_and_approval_wait_are_read_from_systems_of_record():
+def agent_manifest(agent_id, capabilities, status, checked_at, **fields):
+    return AgentManifest(
+        health={"status": status, "checked_at": checked_at},
+        agent_id=agent_id,
+        name=agent_id,
+        description="agent",
+        agent_version=fields.pop("agent_version", "1.0.0"),
+        a2a_endpoint="https://example.invalid/a2a",
+        capabilities=capabilities,
+        input_schema={"type": "object"},
+        output_schema={"type": "object"},
+        **fields,
+    )
+
+
+def readiness_world(policy=None):
+    clock = TickingClock()
+    sink = InMemoryMetricSink()
+    agents = InMemoryAgentRegistryRepository()
+    registry = AgentRegistry(agents, clock=clock, policy=policy)
+    collector = PlatformCollector(
+        Metrics(sink, clock=clock), agents=agents, readiness=lambda: registry.policy
+    )
+
+    def ready(capability):
+        collector.collect()
+        return sink.value("capability.agents.ready", capability=capability)
+
+    def discoverable(capability, permissions=frozenset()):
+        return len(
+            registry.discover(
+                required_capabilities=frozenset({capability}), allowed_permissions=permissions
+            )
+        )
+
+    return SimpleNamespace(
+        clock=clock, sink=sink, agents=agents, registry=registry, collector=collector,
+        ready=ready, discoverable=discoverable,
+    )  # fmt: skip
+
+
+def test_readiness_gauge_follows_registry_freshness_without_a_registration_update():
+    w = readiness_world()
+    fresh = w.clock()
+    w.registry.register(agent_manifest("inv-1", ("investigation",), "healthy", fresh))
+    w.registry.register(
+        agent_manifest("old-1", ("verification",), "healthy", fresh - timedelta(hours=1))
+    )
+    w.registry.register(agent_manifest("new-1", ("implementation",), "healthy", None))
+    w.registry.register(
+        agent_manifest("future-1", ("review",), "healthy", fresh + timedelta(minutes=10))
+    )
+    # Fresh observation: ready, and discovery agrees.
+    assert w.ready("investigation") == 1 == w.discoverable("investigation")
+    # The reviewed case: healthy but observed an hour ago is not dispatchable.
+    assert w.ready("verification") == 0 == w.discoverable("verification")
+    # Never observed, and observed "in the future", are not ready either.
+    assert w.ready("implementation") == 0 == w.discoverable("implementation")
+    assert w.ready("review") == 0 == w.discoverable("review")
+    # Raw registered health is a different question and is reported separately.
+    assert w.sink.value("agents.registered", status="healthy") == 4
+
+    # Time passes with no registration or health update: readiness falls to zero.
+    revision = w.registry.get("inv-1").revision
+    w.clock.advance(299)
+    assert w.ready("investigation") == 1
+    w.clock.advance(2)
+    assert w.ready("investigation") == 0 == w.discoverable("investigation")
+    assert w.registry.get("inv-1").revision == revision
+    assert w.sink.value("agents.registered", status="healthy") == 4
+    # The future observation becomes current as the clock reaches it.
+    w.clock.advance(400)
+    assert w.ready("review") == 1 == w.discoverable("review")
+
+
+def test_readiness_gauge_applies_the_configured_registry_policy():
+    from ai_dlc.application.agent_registry.readiness import ReadinessPolicy
+
+    w = readiness_world()
+    now = w.clock()
+    w.registry.register(agent_manifest("inv-1", ("investigation",), "healthy", now))
+    w.registry.register(agent_manifest("inv-2", ("investigation",), "degraded", now))
+    w.registry.register(agent_manifest("inv-3", ("investigation",), "unhealthy", now))
+    w.registry.register(agent_manifest("inv-4", ("investigation",), "unknown", now))
+    w.registry.register(
+        agent_manifest("ver-1", ("verification",), "healthy", now, agent_version="1.4.0")
+    )
+    w.registry.register(
+        agent_manifest("ver-2", ("verification", "review"), "healthy", now, agent_version="2.0.0")
+    )
+    record = w.registry.get("inv-1")
+    disabled = agent_manifest("inv-5", ("investigation",), "healthy", now)
+    w.agents.put(
+        record.model_copy(update={"manifest": disabled, "revision": 1, "enabled": False}),
+        expected_revision=None,
+    )
+
+    # Default policy: degraded agents are dispatchable; unhealthy, unknown, disabled are not.
+    assert w.ready("investigation") == 2 == w.discoverable("investigation")
+    assert w.ready("verification") == 2
+    assert [
+        w.sink.value("agents.registered", status=s)
+        for s in ("healthy", "degraded", "unhealthy", "unknown", "disabled")
+    ] == [3, 1, 1, 1, 1]
+
+    # The collector follows the registry's policy object, as dispatch does.
+    w.registry.policy = ReadinessPolicy(
+        allow_degraded=False, required_agent_majors={"verification": 2}
+    )
+    assert w.ready("investigation") == 1 == w.discoverable("investigation")
+    # Version compatibility is per capability: 1.x may not serve verification...
+    assert w.ready("verification") == 1 == w.discoverable("verification")
+    # ...and the restriction on verification does not affect the agent's other capability.
+    assert w.ready("review") == 1 == w.discoverable("review")
+    w.registry.policy = ReadinessPolicy(max_health_age_seconds=1)
+    w.clock.advance(2)
+    assert w.ready("investigation") == 0 == w.discoverable("investigation")
+
+    # Without a configured policy the registry's default applies, not "status == healthy".
+    w.registry.policy = ReadinessPolicy()
+    w.clock.advance(-2)
+    default = PlatformCollector(w.collector.metrics, agents=w.agents)
+    default.collect()
+    assert w.sink.value("capability.agents.ready", capability="investigation") == 2
+
+
+def test_readiness_gauge_takes_no_authorization_grants():
+    w = readiness_world()
+    now = w.clock()
+    w.registry.register(
+        agent_manifest(
+            "inv-1", ("investigation",), "healthy", now, permissions=frozenset({"jira.read"})
+        )
+    )
+    # Whether a given principal may use the agent depends on that principal's grants.
+    assert w.discoverable("investigation") == 0
+    assert w.discoverable("investigation", frozenset({"jira.read"})) == 1
+    # The global gauge neither receives grants nor claims the agent is ready for everyone:
+    # it counts agents dispatchable to a principal who holds the agent's permissions.
+    assert w.ready("investigation") == 1
+    import inspect
+
+    assert "permission" not in " ".join(inspect.signature(PlatformCollector.collect).parameters)
+    assert set(inspect.signature(PlatformCollector.__init__).parameters) == {
+        "self", "metrics", "agents", "approvals", "initiatives", "readiness",
+    }  # fmt: skip
+
+
+def test_composition_gives_the_collector_the_dispatch_readiness_policy():
+    from test_workspace_service import World as WorkspaceWorld
+
+    from ai_dlc.application.agent_registry.readiness import ReadinessPolicy
+    from ai_dlc.composition.operational import build_operational_state
+
+    w = WorkspaceWorld()
+    agents = InMemoryAgentRegistryRepository()
+    strict = ReadinessPolicy(allow_degraded=False, max_health_age_seconds=60)
+    registry = AgentRegistry(agents, clock=w.clock, policy=strict)
+    registry.register(agent_manifest("inv-1", ("investigation",), "degraded", w.clock()))
+    registry.register(agent_manifest("ver-1", ("verification",), "healthy", w.clock()))
+    common = dict(
+        dynamodb_client=w.client, table_name=TABLE, contexts=w.contexts,
+        authorization=w.authorization, clock=w.clock, agent_repository=agents,
+    )  # fmt: skip
+
+    def ready(state, capability):
+        state.collector.collect()
+        return state.metrics.sinks[0].value("capability.agents.ready", capability=capability)
+
+    # The registry dispatch discovers through supplies the policy.
+    state = build_operational_state(**common, registry=registry)
+    assert (ready(state, "investigation"), ready(state, "verification")) == (0, 1)
+    # An orchestrator configured with its own readiness policy is what dispatch enforces.
+    orchestrator = SimpleNamespace(readiness_policy=ReadinessPolicy(), tracer=None)
+    state = build_operational_state(**common, registry=registry, orchestrator=orchestrator)
+    assert (ready(state, "investigation"), ready(state, "verification")) == (1, 1)
+    # Policy replaced after wiring is followed; so is the clock.
+    orchestrator.readiness_policy = strict
+    assert ready(state, "investigation") == 0
+    w.clock.advance(61)
+    assert ready(state, "verification") == 0
+    # No registry here: an explicit trusted policy, else the registry default.
+    explicit = build_operational_state(**common, readiness_policy=strict)
+    assert ready(explicit, "investigation") == 0
+
+
+def test_approval_wait_and_pipeline_health_are_read_from_systems_of_record():
     clock = TickingClock()
     sink = InMemoryMetricSink()
     metrics = Metrics(sink, clock=clock)
-
-    agents = InMemoryAgentRegistryRepository()
-    registry = AgentRegistry(agents, clock=clock)
-
-    def manifest(agent_id, capabilities, status):
-        return AgentManifest(
-            health={"status": status, "checked_at": clock()},
-            agent_id=agent_id,
-            name=agent_id,
-            description="agent",
-            agent_version="1.0.0",
-            a2a_endpoint="https://example.invalid/a2a",
-            capabilities=capabilities,
-            input_schema={"type": "object"},
-            output_schema={"type": "object"},
-        )
-
-    registry.register(manifest("inv-1", ("investigation",), "healthy"))
-    registry.register(manifest("inv-2", ("investigation", "verification"), "unhealthy"))
-    registry.register(manifest("impl-1", ("implementation",), "degraded"))
 
     repository = MeteredApprovalRepository(InMemoryApprovalRepository(), metrics)
     service, _ = test_approval.setup(repository)
@@ -383,20 +549,11 @@ def test_agent_health_and_approval_wait_are_read_from_systems_of_record():
     initiative = test_approval.PROFILE.initiative.id
     assert sink.value("approval.decisions") == 0  # a request is not a decision
 
-    collector = PlatformCollector(
-        metrics, agents=agents, approvals=repository, initiatives=(initiative,)
-    )
+    collector = PlatformCollector(metrics, approvals=repository, initiatives=(initiative,))
     collector.sources["spans"] = lambda: 7
     # Ages are measured from the persisted request time of each approval.
     metrics.clock = lambda: first.requested_at + timedelta(minutes=30)
     collector.collect()
-    assert [
-        sink.value("agents.registered", status=s) for s in ("healthy", "degraded", "unhealthy")
-    ] == [1, 1, 1]
-    assert sink.value("capability.agents.ready", capability="investigation") == 1
-    # Registered but with no healthy agent: reported as zero, which is what an alarm needs.
-    assert sink.value("capability.agents.ready", capability="verification") == 0
-    assert sink.value("capability.agents.ready", capability="implementation") == 0
     assert sink.value("approval.pending", initiative=initiative) == 2
     assert sink.value("approval.pending.oldest_age_ms", initiative=initiative) == 30 * 60 * 1000
     assert sink.value("telemetry.dropped", source="spans") == 7

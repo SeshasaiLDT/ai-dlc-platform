@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from threading import RLock
 from typing import Literal, Protocol
 
+from ai_dlc.application.agent_registry.readiness import ReadinessPolicy, eligibility_reasons
+
 from .transitions import pass_ended, step_transitions
 
 Kind = Literal["counter", "histogram", "gauge"]
@@ -201,9 +203,12 @@ CATALOG: dict[str, MetricDefinition] = {
            "Invocations whose usage or cost could not be determined."),
         # agent health
         _m("agents.registered", "gauge", "Count", ["status"],
-           "Registered agents by health status (or `disabled`)."),
+           "Registered agents by last reported health status (or `disabled`), however old "
+           "the observation. Not a readiness signal."),
         _m("capability.agents.ready", "gauge", "Count", ["capability"],
-           "Enabled, healthy agents per capability. Zero means the capability is down."),
+           "Agents the registry readiness policy would dispatch this capability to now "
+           "(enabled, allowed health status, fresh observation, compatible versions), "
+           "before any principal's permission grants. Zero means nobody can be served."),
         # approval wait
         _m("approval.decisions", "counter", "Count", ["initiative", "outcome"],
            "Approvals decided."),
@@ -594,10 +599,22 @@ class MeteredApprovalRepository:
 class PlatformCollector:
     """Point-in-time gauges, read from the systems of record on each `collect()`."""
 
-    def __init__(self, metrics: Metrics, *, agents=None, approvals=None, initiatives=()):
+    def __init__(
+        self,
+        metrics: Metrics,
+        *,
+        agents=None,
+        approvals=None,
+        initiatives=(),
+        readiness: ReadinessPolicy | Callable[[], ReadinessPolicy] | None = None,
+    ):
         # `agents` is the AgentRegistryRepository: the collector needs every registered
         # agent, not the permission-filtered view a caller gets from discovery.
+        # `readiness` is the trusted ReadinessPolicy dispatch uses (or a callable returning
+        # it, so a registry whose policy is replaced is followed). It never comes from a
+        # request. Without one the registry's own default policy applies.
         self.metrics, self.registry, self.approvals = metrics, agents, approvals
+        self.readiness = readiness
         self.initiatives = tuple(initiatives)
         self.sources: dict[str, Callable[[], int]] = {}
 
@@ -606,12 +623,28 @@ class PlatformCollector:
         if self.registry is not None:
             statuses = {"healthy": 0, "degraded": 0, "unhealthy": 0, "unknown": 0, "disabled": 0}
             ready: dict[str, int] = {}
+            policy = self.readiness() if callable(self.readiness) else self.readiness
+            policy = policy or ReadinessPolicy()
             for agent in self.registry.list_all():
+                # Raw registered health: what the last observation said, however old.
                 status = agent.manifest.health.status if agent.enabled else "disabled"
                 statuses[status] = statuses.get(status, 0) + 1
                 for capability in agent.manifest.capabilities:
                     ready.setdefault(capability, 0)
-                    if agent.enabled and status == "healthy":
+                    # Dispatch readiness: the registry's own rule (enabled, health status
+                    # allowed by policy, observation present, not from the future and
+                    # fresh at `now`, manifest/A2A/agent-version compatibility for this
+                    # capability). Permission grants belong to a principal and initiative,
+                    # so that one rule is neutralized here rather than assumed: the gauge
+                    # says an agent is dispatchable to *someone*, not to everyone.
+                    reasons = eligibility_reasons(
+                        agent,
+                        now=now,
+                        policy=policy,
+                        required_capabilities=frozenset({capability}),
+                        allowed_permissions=frozenset(agent.manifest.permissions),
+                    )
+                    if not reasons:
                         ready[capability] += 1
             for status, count in statuses.items():
                 self.metrics.record("agents.registered", count, status=status)
