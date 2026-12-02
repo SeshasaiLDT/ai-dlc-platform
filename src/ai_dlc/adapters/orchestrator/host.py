@@ -14,7 +14,11 @@ from ai_dlc.application.orchestrator.service import Orchestrator, SingleAgentReq
 from ai_dlc.application.planning import PlanError, PlanningRequest, PlanningService
 from ai_dlc.application.workflow.executor import ExecutePlanRequest, WorkflowExecutor
 from ai_dlc.application.workflow.recovery import RecoveryService
-from ai_dlc.application.workflow.recovery_models import ExecutionRequest, StartExecution
+from ai_dlc.application.workflow.recovery_models import (
+    ExecutionRequest,
+    StartExecution,
+    public_execution,
+)
 
 from .operations import OPERATIONS, dispatch
 
@@ -48,6 +52,7 @@ class Dependencies:
     recovery: RecoveryService | None = None
     # Epic AIDLC-8 operational services; each absent service answers 503 for its operations.
     workspaces: object | None = None
+    tasks: object | None = None
 
 
 class RuntimeApp:
@@ -141,20 +146,7 @@ class RuntimeApp:
                                     result = await recovery.cancel(request.request, principal)
                                 else:
                                     result = await recovery.resume(request.request, principal)
-                                status, body = (
-                                    200,
-                                    result.model_dump(
-                                        mode="json",
-                                        exclude={
-                                            "claim_token": True,
-                                            "steps": {
-                                                "__all__": {
-                                                    "attempts": {"__all__": {"endpoint": True}}
-                                                }
-                                            },
-                                        },
-                                    ),
-                                )
+                                status, body = 200, public_execution(result)
                             except PlanError as error:
                                 status = 403 if error.code == "authorization_failed" else 409
                                 if (

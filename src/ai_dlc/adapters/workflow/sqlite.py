@@ -2,10 +2,10 @@
 
 import sqlite3
 from contextlib import closing
-from datetime import timedelta
 
 from ai_dlc.application.planning import PlanError
 from ai_dlc.application.workflow.recovery_models import ExecutionRecord
+from ai_dlc.application.workflow.recovery_rules import cancel_change, claim_change, save_change
 
 
 class SQLiteExecutionRepository:
@@ -59,7 +59,8 @@ class SQLiteExecutionRepository:
         except (sqlite3.Error, ValueError):
             raise PlanError("execution_storage_failed") from None
 
-    def get(self, execution_id):
+    def get(self, execution_id, *, initiative_id=None):
+        """Keyed by execution ID alone; RecoveryService enforces the initiative match."""
         try:
             with closing(self._connect()) as db:
                 row = db.execute(
@@ -91,105 +92,11 @@ class SQLiteExecutionRepository:
         except (sqlite3.Error, ValueError):
             raise PlanError("execution_storage_failed") from None
 
-    def claim(self, execution_id, token, now, seconds):
-        def change(old):
-            if old.state in {"succeeded", "cancelled"}:
-                raise PlanError("execution_conflict")
-            if old.claim_token == token and old.lease_until <= now:
-                raise PlanError("execution_conflict")
-            if old.claim_token and old.lease_until > now and old.claim_token != token:
-                raise PlanError("execution_busy")
-            return old.model_copy(
-                update={
-                    "claim_token": token,
-                    "lease_until": now + timedelta(seconds=seconds),
-                    "revision": old.revision + 1,
-                    "updated_at": now,
-                }
-            )
-
-        return self._change(execution_id, change)
+    def claim(self, execution_id, token, now, seconds, *, initiative_id=None):
+        return self._change(execution_id, lambda old: claim_change(old, token, now, seconds))
 
     def save(self, record, token, now):
-        def change(old):
-            if (
-                old.claim_token != token
-                or old.lease_until <= now
-                or old.revision != record.revision
-            ):
-                raise PlanError("execution_conflict")
-            transitions = {
-                "queued": {"queued", "active"},
-                "active": {"active", "succeeded", "partial", "failed", "uncertain", "cancelled"},
-                "partial": {"partial", "active"},
-                "failed": {"failed", "active"},
-                "uncertain": {"uncertain", "active"},
-                "succeeded": {"succeeded"},
-                "cancelled": {"cancelled"},
-            }
-            if record.state not in transitions[old.state]:
-                raise PlanError("execution_conflict")
-            immutable = {
-                "execution_id",
-                "plan_id",
-                "initiative_id",
-                "principal_id",
-                "provider",
-                "idempotency_key",
-                "request_id",
-                "correlation_id",
-                "trace_id",
-                "created_at",
-                "deadline",
-                "policy",
-            }
-            if any(getattr(old, key) != getattr(record, key) for key in immutable):
-                raise PlanError("execution_conflict")
-            # Completed outputs cannot be overwritten by stale workers or retries.
-            for before, after in zip(old.steps, record.steps, strict=True):
-                if before.step_id != after.step_id or before.task_id != after.task_id:
-                    raise PlanError("execution_conflict")
-                if len(after.attempts) < len(before.attempts):
-                    raise PlanError("execution_conflict")
-                immutable_count = len(before.attempts) - (
-                    1 if before.state in {"active", "uncertain"} else 0
-                )
-                if after.attempts[:immutable_count] != before.attempts[:immutable_count]:
-                    raise PlanError("execution_conflict")
-                if before.state == "succeeded" and before != after:
-                    raise PlanError("execution_conflict")
-                allowed = {
-                    "queued": {"queued", "active", "blocked", "cancelled", "failed"},
-                    "active": {"active", "succeeded", "failed", "uncertain", "cancelled"},
-                    "failed": {"failed", "active", "cancelled"},
-                    "blocked": {"blocked", "active", "cancelled", "failed"},
-                    "uncertain": {"uncertain", "succeeded", "failed", "cancelled"},
-                    "succeeded": {"succeeded"},
-                    "cancelled": {"cancelled"},
-                }
-                if after.state not in allowed[before.state]:
-                    raise PlanError("execution_conflict")
-            return record.model_copy(
-                update={
-                    "revision": old.revision + 1,
-                    "updated_at": now,
-                    "cancel_requested": old.cancel_requested or record.cancel_requested,
-                }
-            )
+        return self._change(record.execution_id, lambda old: save_change(old, record, token, now))
 
-        return self._change(record.execution_id, change)
-
-    def cancel(self, execution_id, now):
-        def change(old):
-            if old.state in {"succeeded", "cancelled"} or old.cancel_requested:
-                return old
-            return old.model_copy(
-                update={
-                    "cancel_requested": True,
-                    "cancellation": "requested",
-                    "updated_at": now,
-                    "revision": old.revision + 1,
-                }
-            )
-
-        return self._change(execution_id, change)
+    def cancel(self, execution_id, now, *, initiative_id=None):
+        return self._change(execution_id, lambda old: cancel_change(old, now))

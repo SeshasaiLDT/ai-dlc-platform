@@ -9,6 +9,7 @@ import inspect
 from pydantic import ValidationError
 
 from ai_dlc.application.planning import PlanError
+from ai_dlc.application.workspace import execution
 from ai_dlc.application.workspace import service as workspace
 from ai_dlc.application.workspace.ports import WorkspaceError
 
@@ -29,9 +30,12 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "task.list": ("workspaces", workspace.ListWorkspaceItems, "list_tasks"),
     "task.link_approval": ("workspaces", workspace.LinkApproval, "link_approval"),
     "task.approvals": ("workspaces", workspace.ListTaskItems, "list_approvals"),
+    "task.submit_plan": ("tasks", execution.SubmitPlan, "submit_plan"),
+    "task.start": ("tasks", workspace.TaskRef, "start"),
+    "task.status": ("tasks", workspace.TaskRef, "status"),
+    "task.resume": ("tasks", workspace.TaskRef, "resume"),
+    "task.cancel": ("tasks", workspace.TaskRef, "cancel"),
 }
-
-_CONFLICTS = frozenset({"stale_revision", "conflict", "workspace_archived", "session_ended"})
 
 
 def error_status(code: str) -> int:
@@ -65,6 +69,6 @@ async def dispatch(dependencies, payload: dict, principal) -> tuple[int, dict]:
             result = await result
     except (WorkspaceError, PlanError) as error:
         return error_status(error.code), {"error": error.code}
-    except ValidationError:
+    except (ValidationError, ValueError):
         return 400, {"error": "invalid_request"}
     return 200, result.model_dump(mode="json")

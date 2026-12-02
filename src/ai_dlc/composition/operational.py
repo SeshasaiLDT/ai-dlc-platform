@@ -7,13 +7,22 @@ clients with its own credentials and passes them in; tests pass the local double
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from ai_dlc.adapters.planning.dynamodb import DynamoDbPlanRepository
+from ai_dlc.adapters.s3.objects import S3ExecutionPayloadStore
+from ai_dlc.adapters.workflow.dynamodb import DynamoDbExecutionRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
+from ai_dlc.application.planning import PlanningService
+from ai_dlc.application.workflow.recovery import RecoveryService
+from ai_dlc.application.workspace.execution import TaskExecutionService
 from ai_dlc.application.workspace.service import WorkspaceService
 
 
 @dataclass(frozen=True)
 class OperationalState:
     workspaces: WorkspaceService
+    planning: PlanningService | None = None
+    recovery: RecoveryService | None = None
+    tasks: TaskExecutionService | None = None
 
 
 def build_operational_state(
@@ -23,10 +32,22 @@ def build_operational_state(
     contexts,
     authorization,
     approvals=None,
+    registry=None,
+    orchestrator=None,
+    s3_client=None,
+    payload_bucket: str | None = None,
+    retry_policy=None,
+    plan_limits=None,
     environment: str = "runtime",
     clock=lambda: datetime.now(UTC),
+    poll_seconds: float = 0.1,
 ) -> OperationalState:
-    """`contexts` and `authorization` must be the instances planning and dispatch use."""
+    """`contexts`, `authorization` and `registry` must be the instances dispatch uses.
+
+    With a registry, orchestrator and payload bucket the result also carries planning,
+    recovery and task execution on shared DynamoDB state. Without them only the workspace
+    service is built; the host then answers 503 for execution operations.
+    """
     workspaces = WorkspaceService(
         contexts,
         authorization,
@@ -35,4 +56,29 @@ def build_operational_state(
         environment=environment,
         clock=clock,
     )
-    return OperationalState(workspaces=workspaces)
+    if registry is None or orchestrator is None or s3_client is None or not payload_bucket:
+        return OperationalState(workspaces=workspaces)
+    planning = PlanningService(
+        registry,
+        contexts,
+        authorization,
+        DynamoDbPlanRepository(dynamodb_client, table_name),
+        limits=plan_limits,
+        clock=clock,
+    )
+    recovery = RecoveryService(
+        planning,
+        orchestrator,
+        DynamoDbExecutionRepository(
+            dynamodb_client, table_name, S3ExecutionPayloadStore(s3_client, payload_bucket)
+        ),
+        policy=retry_policy,
+        clock=clock,
+        poll_seconds=poll_seconds,
+    )
+    return OperationalState(
+        workspaces=workspaces,
+        planning=planning,
+        recovery=recovery,
+        tasks=TaskExecutionService(workspaces, planning, recovery, clock=clock),
+    )

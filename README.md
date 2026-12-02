@@ -142,3 +142,7 @@ Every key is initiative scoped.
 defines the authorized workspace, session and task-history operations, their
 conditional-write and pagination rules, and the DynamoDB adapter with an
 injected client.
+
+[Durable task execution state](docs/architecture/durable-task-execution.md)
+moves the AIDLC-57 execution contracts onto shared DynamoDB state, offloads
+large step payloads to S3, and links workspace tasks to plans and executions.

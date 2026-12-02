@@ -92,7 +92,7 @@ from ai_dlc.composition.operational import build_operational_state
 state = build_operational_state(
     dynamodb_client=boto3.client("dynamodb"),  # supplied by the deployment
     table_name=os.environ["AIDLC_OPERATIONAL_TABLE"],
-    contexts=contexts,            # same instances planning and dispatch use
+    contexts=contexts,  # same instances planning and dispatch use
     authorization=authorization,
     approvals=approval_repository,
 )

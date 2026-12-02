@@ -31,7 +31,7 @@ DEFAULT_PAGE_SIZE = 25
 TASK_TRANSITIONS: dict[str, frozenset[str]] = {
     "waiting": frozenset({"waiting", "running", "failed", "cancelled", "completed"}),
     "running": frozenset({"running", "waiting", "failed", "cancelled", "completed"}),
-    "failed": frozenset({"failed", "waiting", "running", "cancelled"}),
+    "failed": frozenset({"failed", "waiting", "running", "cancelled", "completed"}),
     "cancelled": frozenset({"cancelled"}),
     "completed": frozenset({"completed"}),
 }

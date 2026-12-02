@@ -74,7 +74,17 @@ class RecoveryService:
         )
 
     def status(self, request: ExecutionRequest, principal):
-        record = self.repository.get(request.execution_id)
+        # Membership of the requested initiative first: a caller outside it learns nothing,
+        # whichever way the storage adapter partitions executions.
+        try:
+            self.planning.contexts.resolve(
+                AuthenticatedRuntimeSelection(
+                    principal, request.initiative_id, "runtime", request.execution_id
+                )
+            )
+        except Exception:
+            raise PlanError("authorization_failed") from None
+        record = self.repository.get(request.execution_id, initiative_id=request.initiative_id)
         if (record.initiative_id, record.principal_id, record.provider) != (
             request.initiative_id,
             principal.subject_id,
@@ -93,7 +103,9 @@ class RecoveryService:
 
     async def cancel(self, request, principal):
         self.status(request, principal)
-        self.repository.cancel(request.execution_id, self.clock())
+        self.repository.cancel(
+            request.execution_id, self.clock(), initiative_id=request.initiative_id
+        )
         # A live worker observes intent via its bounded persisted-state monitor.
         try:
             return await self.resume(request, principal)
@@ -105,7 +117,7 @@ class RecoveryService:
     def _save(self, record, token):
         # Only the lease holder writes results. Concurrent cancel/heartbeat updates merge intent.
         for _ in range(4):
-            current = self.repository.get(record.execution_id)
+            current = self.repository.get(record.execution_id, initiative_id=record.initiative_id)
             if current.claim_token != token or current.lease_until <= self.clock():
                 raise PlanError("execution_conflict")
             merged = record.model_copy(
@@ -133,7 +145,7 @@ class RecoveryService:
             return record
         # Cancellation remains available to owners whose capability grants were revoked.
         if record.cancel_requested:
-            plan = self.planning.repository.get(record.plan_id)
+            plan = self.planning.repository.get(record.plan_id, initiative_id=record.initiative_id)
         else:
             plan = self.planning.load_for_execution(record.plan_id, record.initiative_id, principal)
         from ai_dlc.application.planning.models import order_steps
@@ -143,14 +155,22 @@ class RecoveryService:
         if [s.step_id for s in record.steps] != [s.step_id for s in plan.steps]:
             raise PlanError("execution_conflict")
         token = uuid4().hex
-        record = self.repository.claim(record.execution_id, token, self.clock(), self.lease_seconds)
+        record = self.repository.claim(
+            record.execution_id,
+            token,
+            self.clock(),
+            self.lease_seconds,
+            initiative_id=record.initiative_id,
+        )
         record = self._save(record.model_copy(update={"state": "active"}), token)
         deadline = min(
             record.deadline, record.created_at + timedelta(seconds=self.policy.execution_seconds)
         )
         try:
             for index, step in enumerate(plan.steps):
-                current = self.repository.get(record.execution_id)
+                current = self.repository.get(
+                    record.execution_id, initiative_id=record.initiative_id
+                )
                 record = record.model_copy(update={"cancel_requested": current.cancel_requested})
                 item = record.steps[index]
                 if item.state in {"succeeded", "cancelled"}:
@@ -281,12 +301,23 @@ class RecoveryService:
                     if record.cancel_requested:
                         raise PlanError("execution_cancelled")
 
-                async def monitor(execution_id=record.execution_id, attempt=attempt, stop=stop):
+                async def monitor(
+                    execution_id=record.execution_id,
+                    initiative_id=record.initiative_id,
+                    attempt=attempt,
+                    stop=stop,
+                ):
                     while True:
-                        current = self.repository.get(execution_id)
+                        current = self.repository.get(execution_id, initiative_id=initiative_id)
                         if current.cancel_requested or self.clock() >= attempt.deadline:
                             stop.set()
-                        self.repository.claim(execution_id, token, self.clock(), self.lease_seconds)
+                        self.repository.claim(
+                            execution_id,
+                            token,
+                            self.clock(),
+                            self.lease_seconds,
+                            initiative_id=initiative_id,
+                        )
                         await asyncio.sleep(self.poll_seconds)
 
                 call = asyncio.create_task(

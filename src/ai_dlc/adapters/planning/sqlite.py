@@ -58,7 +58,8 @@ class SQLitePlanRepository:
         except (sqlite3.Error, ValueError):
             raise PlanError("plan_persistence_failed") from None
 
-    def get(self, plan_id: str) -> TaskPlan:
+    def get(self, plan_id: str, *, initiative_id: str | None = None) -> TaskPlan:
+        """Keyed by plan ID alone; PlanningService enforces the initiative match."""
         try:
             with closing(self._connect()) as db:
                 row = db.execute(
