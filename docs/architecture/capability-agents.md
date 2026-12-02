@@ -236,3 +236,59 @@ PYTHONPATH=src python -m ai_dlc.evaluation --agent-version 1.1.0 --repeat 3 \
   **contract and regression evaluation** of the agents' handling (validation, evidence, honest
   sources, limits, verdicts, independence). It says nothing about live model quality, and it uses
   the checked-out code under the label you give it.
+
+## End-to-end validation (AIDLC-75)
+
+`tests/test_capability_agents_e2e.py` runs the agents through the real orchestrator, agent registry,
+planning, durable recovery and A2A server/client wire adapters (only the SDK transport is a double),
+using manifests from `capability_manifest`:
+
+| Concern | Covered by |
+|---|---|
+| Initiative context | trusted `AgentContext` built by the platform; lineage carries the initiative; request claims are rejected |
+| Permissions | the orchestrator refuses a capability the principal lacks before any agent or model runs; reviewer context is attenuated |
+| Tools | the harness `McpClient` facade over provider doubles (the real gateway, knowledge and workspace providers are covered by their own agent tests) |
+| Model routing | `GovernedModelProvider` over `GovernedModelClient`: role routing, registry, admission, accounting; reviewer independence |
+| Artifacts | a published implementation result is read through the real `ArtifactService` and verified |
+| Telemetry | real `TracingTelemetry` and `MetricsTelemetry` receive event names and counts, never content |
+| Registry discovery | a capability with no registered agent fails `agent_not_found`; registering a manifest makes it dispatchable with no orchestrator change |
+| Non-POS scenarios | the same agent classes run on other initiatives and languages through configuration alone (`configs/capability-agents/`) |
+
+Running locally:
+
+```bash
+source .venv/bin/activate
+pytest -q                                              # whole suite (offline)
+pytest tests/test_capability_agents_e2e.py -q          # end-to-end
+PYTHONPATH=src python -m ai_dlc.evaluation             # offline evaluation dataset
+```
+
+## Coverage of AIDLC-9 acceptance criteria
+
+| Ticket | Where |
+|---|---|
+| AIDLC-67 contract | `capability_agents/contracts.py`, `catalog.py`, `tests/test_capability_contracts.py` |
+| AIDLC-74 bounded iteration | `limits.py`, `settings.py`, `engine.py`, `tests/test_capability_limits.py` |
+| AIDLC-68 Investigation | `investigation.py`, `knowledge/harness.py`, `tests/test_investigation_agent.py` |
+| AIDLC-69 Change Impact | `change_impact.py`, `tests/test_change_impact_agent.py` |
+| AIDLC-70 Code Analysis | `code_analysis.py`, `local_workspace/harness.py`, `tests/test_code_analysis_agent.py` |
+| AIDLC-71 Implementation | `implementation.py`, `artifacts.py`, `tests/test_implementation_agent.py` |
+| AIDLC-72 Verification | `verification.py`, `model_governance/harness.py`, `review_recording.py`, `tests/test_verification_agent.py` |
+| AIDLC-73 evaluation | `src/ai_dlc/evaluation/`, `tests/test_capability_evaluation.py` |
+| AIDLC-75 end-to-end | `tests/test_capability_agents_e2e.py` |
+
+## Limitations
+
+* No agent hosting entry point or deployment infrastructure is shipped. A host constructs
+  `AgentServices` (a `bind` per trusted `AgentContext`) and wraps the agent in the existing
+  `A2AServerAdapter`. No live AWS or model call was made by any test.
+* Offline model and tool doubles prove contract handling, not live model quality or live provider behaviour.
+* The end-to-end tests do not wire the real enterprise gateway into the orchestrated flow. Gateway and
+  knowledge tool paths are exercised in the Investigation, Change Impact and Code Analysis tests.
+* `ArtifactServiceReader` and artifact publication are exercised against in-process DynamoDB/S3 doubles.
+  `publish_step_output` is covered by the existing artifact tests, not re-run through these agents.
+* Read-only reviewer and analysis behaviour removes write permission inside the platform; external
+  systems still need read-only credentials. Local workspaces are temporary and are not durable storage.
+* In-memory repositories used in tests are not durable production storage.
+* An approval-gated local write is reported as `approval_required` (inferred from initiative
+  policy because the workspace service reports an unsatisfied gate as a permission denial).

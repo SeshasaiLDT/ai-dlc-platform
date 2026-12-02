@@ -1,0 +1,17 @@
+# Trusted, deployment-owned capability-agent settings for one initiative.
+# Nothing in a request can change these values; a request may only tighten limits.
+initiative_id: travel-platform
+environment_class: non_production   # production withholds source excerpts from results
+data_classification: internal
+capabilities:
+  investigation:
+    limits: {max_reasoning_steps: 8, max_tool_calls: 12, max_repair_attempts: 2}
+  change_impact:
+    limits: {max_reasoning_steps: 10, max_tool_calls: 16, max_repair_attempts: 2}
+  code_analysis:
+    limits: {max_reasoning_steps: 12, max_tool_calls: 30, max_repair_attempts: 2}
+  implementation:
+    limits: {max_reasoning_steps: 12, max_tool_calls: 20, max_repair_attempts: 2, max_review_rounds: 2}
+    require_approved_design: true
+  verification:
+    limits: {max_reasoning_steps: 8, max_tool_calls: 12, max_repair_attempts: 2, max_review_rounds: 2}

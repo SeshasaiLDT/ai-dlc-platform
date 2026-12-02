@@ -1,0 +1,5 @@
+initiative_id: field-operations
+environment_class: production
+capabilities:
+  investigation:
+    limits: {max_reasoning_steps: 6, max_tool_calls: 8}
