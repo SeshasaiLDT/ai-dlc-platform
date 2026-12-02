@@ -80,7 +80,7 @@ class CodeAnalysisAgent(CapabilityAgent):
             notes = "\nInitiative language and build metadata: " + json.dumps(metadata)
         return Prepared(notes=notes)
 
-    def check_draft(self, draft: Draft, outcome: LoopOutcome, context: AgentContext):
+    def check_draft(self, draft: Draft, outcome: LoopOutcome, context: AgentContext, parsed):
         assert isinstance(draft, CodeAnalysisDraft)
         authorized = context.authorization.allowed_scopes.repository_ids
         problems: list[str] = []

@@ -177,3 +177,36 @@ tests, complexity and risks in a real isolated task workspace.
   `review.maximum_review_attempts`; beyond it the run ends `review_rounds_exhausted`.
 - **Artifact access** goes through `ArtifactReader` (`ArtifactServiceReader` wraps `ArtifactService`
   for the trusted principal); the agent never sees a store or path.
+
+## Verification agent (AIDLC-72)
+
+`VerificationAgent` reviews one immutable subject artifact against acceptance criteria and optional
+security and architecture rules. Its result is **advisory** (`authority: "advisory"`); it never
+approves, merges or deploys.
+
+- **Independence comes from the model path, not a flag.** The agent runs on the
+  `independent_reviewer` role through `GovernedModelProvider` (an adapter over the existing
+  `GovernedModelClient`: registry routing, budget and quota admission, accounting, fallback). The
+  review requirements come from the initiative review policy (`ReviewRequirements`). Generator
+  provenance comes from a trusted `GeneratorProvenanceSource`. If the generator is unknown and the
+  policy does not allow that, or no eligible independent deployment exists, the run fails closed with
+  `independence_unverifiable` and no model is called. The generator is never used to review itself. The
+  output reports the reviewer deployment, model, provider and any independence violations from the
+  trusted registry record of the deployment that actually answered.
+- **Read-only.** The context is attenuated with `attenuate_for_review` (no write or admin
+  permissions) and only read tools are offered. This removes write permission from platform
+  components that check the context; production must still use read-only credentials upstream.
+- **Subject integrity.** The subject is read at the start (body must hash to the recorded digest) and
+  again at the end. If it changed, `unchanged_during_review` is false and the verdict cannot be `pass`.
+- **Runtime-computed verdict.** `fail` when any criterion is `not_met`, a high/critical finding exists
+  or a recorded check failed. `pass` only when every criterion is `met` with cited evidence, no blocking
+  finding, all checks passed, the subject is unchanged and the reviewer is independent. Otherwise
+  `inconclusive`. A model that states a verdict has its output rejected. Criteria the review did
+  not address are `not_evaluable`.
+- **Checks are recorded facts.** For an `implementation_result` subject, checks are derived from the
+  validation recorded inside the subject. They are never model claims, and a subject with no recorded
+  validation cannot pass.
+- **Optional recording.** `ReviewServiceRecorder` records the outcome through the existing
+  `IndependentReviewService`, which re-validates provenance, independence, evidence and attempt
+  limits. The deployment supplies the trusted evidence records; a rejected record leaves
+  `review_record_id` empty.

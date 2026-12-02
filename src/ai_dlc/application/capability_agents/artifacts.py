@@ -29,6 +29,7 @@ class ArtifactSnapshot:
     prior_attempts: int
     predecessor_ids: tuple[str, ...]
     revision: int
+    store_id: str = "artifact-store"
     producer_agent_id: str | None = None
     producer_model_id: str | None = None
     content_verified: bool = True  # the body hashes to the recorded digest
@@ -66,6 +67,7 @@ class ArtifactServiceReader:
             ),
             predecessor_ids=tuple(item.artifact_id for item in record.predecessors),
             revision=record.revision,
+            store_id=record.store_id,
             producer_agent_id=record.producer.agent_id,
             producer_model_id=record.model.model_id,
             content_verified=hashlib.sha256(raw).hexdigest() == record.sha256,

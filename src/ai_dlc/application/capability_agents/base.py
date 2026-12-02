@@ -87,6 +87,8 @@ class Prepared:
     notes: str = ""
     review_round: int = 0
     failure: ExecutionResult | None = None
+    # A per-invocation model (for example one bound to trusted reviewer-independence constraints).
+    model: ModelProvider | None = None
 
 
 def failure(
@@ -184,7 +186,11 @@ class CapabilityAgent:
         return self.tool_names
 
     def check_draft(
-        self, draft: Draft, outcome: LoopOutcome, context: AgentContext
+        self,
+        draft: Draft,
+        outcome: LoopOutcome,
+        context: AgentContext,
+        parsed: CapabilityInput,
     ) -> tuple[str, ...]:
         """Capability-specific checks on a draft, as problems to send back to the model."""
         return ()
@@ -232,7 +238,7 @@ class CapabilityAgent:
             else set(self.tools_for(parsed)) & set(policy.allowed_tools)
         )
         engine = BoundedEngine(
-            model=bound.model,
+            model=prepared.model or bound.model,
             tools=bound.tools,
             assembler=self.services.assembler,
             executor=self.services.executor,
@@ -278,7 +284,7 @@ class CapabilityAgent:
                     f"unknown evidence IDs {unknown[:5]}; valid IDs: {sorted(known) or 'none yet'}",
                 )
             )
-        problems = self.check_draft(draft, outcome, context)
+        problems = self.check_draft(draft, outcome, context, parsed)
         if problems:
             return FinalCheck(problems=problems)
         try:
