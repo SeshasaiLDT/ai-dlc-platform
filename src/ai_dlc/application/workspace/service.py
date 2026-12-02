@@ -125,7 +125,11 @@ class WorkspaceService:
         environment: str = "runtime",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         id_factory: Callable[[datetime], str] = new_sortable_id,
+        audit=None,
     ):
+        # With an AuditTrail, every state change below carries an audit event that the
+        # repository commits in the same transaction as the change.
+        self.audit = audit
         self.contexts, self.authorization, self.repository = contexts, authorization, repository
         self.approvals, self.environment = approvals, environment
         self.clock, self.id_factory = clock, id_factory
@@ -144,6 +148,40 @@ class WorkspaceService:
             )
         except Exception:
             raise WorkspaceError("authorization_failed") from None
+
+    def audited(
+        self,
+        principal: Principal,
+        trusted,
+        action: str,
+        target_type: str,
+        target_id: str,
+        *,
+        details=None,
+        correlation_id: str | None = None,
+        **lineage,
+    ) -> dict:
+        """Repository keyword arguments carrying the audit event for one state change."""
+        if self.audit is None:
+            return {}
+        from ai_dlc.application.audit.models import Actor
+
+        return {
+            "audit": (
+                self.audit.event(
+                    actor=Actor.user(principal),
+                    action=action,
+                    target_type=target_type,
+                    target_id=target_id,
+                    initiative_id=trusted.resolution.authorization.initiative_id,
+                    result="success",
+                    correlation_id=correlation_id or trusted.resolution.correlation_id,
+                    initiative_revision=trusted.initiative_revision,
+                    details=details,
+                    **lineage,
+                ),
+            )
+        }
 
     @staticmethod
     def _owns(record, principal: Principal) -> bool:
@@ -179,19 +217,28 @@ class WorkspaceService:
         if not trusted.resolution.authorization.capabilities:
             raise WorkspaceError("authorization_failed")
         now = self._now()
+        workspace = Workspace(
+            workspace_id=self.id_factory(now),
+            initiative_id=request.initiative_id,
+            name=request.name,
+            description=request.description,
+            visibility=request.visibility,
+            owner_id=principal.subject_id,
+            owner_provider=principal.provider,
+            initiative_revision=trusted.initiative_revision,
+            created_at=now,
+            updated_at=now,
+        )
         return self.repository.create_workspace(
-            Workspace(
-                workspace_id=self.id_factory(now),
-                initiative_id=request.initiative_id,
-                name=request.name,
-                description=request.description,
-                visibility=request.visibility,
-                owner_id=principal.subject_id,
-                owner_provider=principal.provider,
-                initiative_revision=trusted.initiative_revision,
-                created_at=now,
-                updated_at=now,
-            )
+            workspace,
+            **self.audited(
+                principal,
+                trusted,
+                "workspace.created",
+                "workspace",
+                workspace.workspace_id,
+                details={"visibility": workspace.visibility},
+            ),
         )
 
     def list(self, request: ListWorkspaces, principal: Principal) -> Page[Workspace]:
@@ -225,7 +272,7 @@ class WorkspaceService:
 
     def update(self, request: UpdateWorkspace, principal: Principal) -> Workspace:
         request = UpdateWorkspace.model_validate(request.model_dump())
-        workspace, _ = self.workspace_for(request, principal, write=True)
+        workspace, trusted = self.workspace_for(request, principal, write=True)
         if not self._owns(workspace, principal):
             raise WorkspaceError("authorization_failed")
         if workspace.revision != request.expected_revision:
@@ -244,7 +291,17 @@ class WorkspaceService:
             }
         )
         return self.repository.update_workspace(
-            updated, expected_revision=request.expected_revision
+            updated,
+            expected_revision=request.expected_revision,
+            **self.audited(
+                principal,
+                trusted,
+                "workspace.updated",
+                "workspace",
+                workspace.workspace_id,
+                # Which fields changed, and the visibility; never the free-text values.
+                details={"changed": sorted(changes), "visibility": updated.visibility},
+            ),
         )
 
     def archive(self, request: ArchiveWorkspace, principal: Principal) -> Workspace:
@@ -279,6 +336,14 @@ class WorkspaceService:
                 }
             ),
             expected_revision=request.expected_revision,
+            **self.audited(
+                principal,
+                trusted,
+                "workspace.archived",
+                "workspace",
+                workspace.workspace_id,
+                details={"by_owner": self._owns(workspace, principal)},
+            ),
         )
 
     # -- sessions -------------------------------------------------------------------------
@@ -400,19 +465,29 @@ class WorkspaceService:
         ):
             raise WorkspaceError("session_not_found")
         now = self._now()
+        task = TaskRecord(
+            task_id=self.id_factory(now),
+            workspace_id=workspace.workspace_id,
+            initiative_id=workspace.initiative_id,
+            session_id=request.session_id,
+            title=request.title,
+            principal_id=principal.subject_id,
+            provider=principal.provider,
+            created_at=now,
+            updated_at=now,
+            initiative_revision=trusted.initiative_revision,
+        )
         return self.repository.create_task(
-            TaskRecord(
-                task_id=self.id_factory(now),
-                workspace_id=workspace.workspace_id,
-                initiative_id=workspace.initiative_id,
-                session_id=request.session_id,
-                title=request.title,
-                principal_id=principal.subject_id,
-                provider=principal.provider,
-                created_at=now,
-                updated_at=now,
-                initiative_revision=trusted.initiative_revision,
-            )
+            task,
+            **self.audited(
+                principal,
+                trusted,
+                "task.created",
+                "task",
+                task.task_id,
+                details={"workspace_id": task.workspace_id},
+                correlation_id=task.task_id,
+            ),
         )
 
     def get_task(self, request: TaskRef, principal: Principal) -> TaskRecord:
@@ -463,7 +538,16 @@ class WorkspaceService:
                 initiative_id=task.initiative_id,
                 linked_by=principal.subject_id,
                 linked_at=self._now(),
-            )
+            ),
+            **self.audited(
+                principal,
+                self.trusted(principal, task.initiative_id),
+                "task.approval_linked",
+                "task",
+                task.task_id,
+                details={"approval_id": approval.approval_id},
+                correlation_id=task.task_id,
+            ),
         )
 
     def list_approvals(self, request: ListTaskItems, principal: Principal) -> Page[ApprovalLink]:

@@ -159,3 +159,7 @@ UI-facing `task.trace` contract.
 catalog, the platform/dependency failure classification, the authorization
 boundary, and the generated (not deployed) CloudWatch dashboard and alarm
 definitions in `infrastructure/observability/`.
+
+[Audit trail](docs/architecture/audit-trail.md) describes the append-only audit
+events committed with workspace, task, execution and artifact changes, the
+redaction policy, and the storage controls a deployment still has to provide.

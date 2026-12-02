@@ -88,7 +88,7 @@ class TaskExecutionService:
     def _control(self, task: TaskRecord) -> ExecutionRequest:
         return ExecutionRequest(execution_id=task.execution_id, initiative_id=task.initiative_id)
 
-    def _write(self, task: TaskRecord, changes: dict, *, reference=None) -> TaskRecord:
+    def _write(self, task: TaskRecord, changes: dict, *, reference=None, **audit) -> TaskRecord:
         updated = TaskRecord.model_validate(
             {
                 **task.model_dump(),
@@ -98,7 +98,7 @@ class TaskExecutionService:
             }
         )
         return self.workspaces.repository.update_task(
-            updated, expected_revision=task.revision, reference=reference
+            updated, expected_revision=task.revision, reference=reference, **audit
         )
 
     def _reload(self, task: TaskRecord) -> TaskRecord:
@@ -161,6 +161,15 @@ class TaskExecutionService:
             task = self._write(
                 task,
                 {"plan_id": plan.plan_id, "plan_initiative_revision": trusted.initiative_revision},
+                **self.workspaces.audited(
+                    principal,
+                    trusted,
+                    "task.plan_accepted",
+                    "task",
+                    task.task_id,
+                    details={"plan_id": plan.plan_id, "steps": len(request.steps)},
+                    correlation_id=task.task_id,
+                ),
             )
         elif task.plan_id != plan.plan_id:
             raise WorkspaceError("conflict")

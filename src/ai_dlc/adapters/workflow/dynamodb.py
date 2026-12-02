@@ -9,6 +9,7 @@ call. Step payloads above the inline limit are offloaded to an immutable payload
 import json
 from collections import OrderedDict
 
+from ai_dlc.adapters.audit.dynamodb import audit_operations
 from ai_dlc.adapters.dynamodb import keys
 from ai_dlc.adapters.dynamodb.schema import GSI1
 from ai_dlc.adapters.dynamodb.table import (
@@ -29,6 +30,7 @@ from ai_dlc.application.workflow.recovery_rules import (
     save_change,
 )
 
+_TRANSACTION_ITEMS = 100  # DynamoDB's limit for one transaction
 INLINE_PAYLOAD_BYTES = 32 * 1024
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 _FAILURES = (StoreUnavailable, ObjectStoreError, ValueError, KeyError)
@@ -43,7 +45,11 @@ class DynamoDbExecutionRepository:
         *,
         inline_payload_bytes: int = INLINE_PAYLOAD_BYTES,
         max_payload_bytes: int = MAX_PAYLOAD_BYTES,
+        audit=None,
     ):
+        # `audit(before, after, limit=)` returns the audit events for one committed change;
+        # they are written in the same transaction as that change (AIDLC-66).
+        self._audit = audit
         if not 0 < inline_payload_bytes <= 256 * 1024 or max_payload_bytes < inline_payload_bytes:
             raise ValueError("payload limits must fit a DynamoDB item")
         self._table = OperationalTable(client, table_name)
@@ -129,6 +135,11 @@ class DynamoDbExecutionRepository:
             data["result"].update(json.loads(payload))
         return DurableStep.model_validate(data)
 
+    def _audited(self, before, after, room: int) -> list[dict]:
+        if self._audit is None:
+            return []
+        return audit_operations(self._table, self._audit(before, after, limit=room))
+
     def _load(self, initiative_id: str, execution_id: str) -> ExecutionRecord:
         pk = keys.execution_pk(initiative_id, execution_id)
         items = {item["sk"]: item for item in self._table.query_all(pk)}
@@ -181,6 +192,7 @@ class DynamoDbExecutionRepository:
                     for index in range(len(record.steps))
                 ),
             ]
+            operations += self._audited(None, record, _TRANSACTION_ITEMS - len(operations))
             try:
                 self._table.transact(operations)
                 return record
@@ -214,13 +226,22 @@ class DynamoDbExecutionRepository:
                 if new is old:
                     return old
                 new = ExecutionRecord.model_validate_json(new.model_dump_json())
+                conditions = (("exists", "pk"), ("eq", "revision", old.revision))
+                audit = self._audited(old, new, _TRANSACTION_ITEMS - 1)
                 try:
-                    self._table.put(
-                        self._header(new), ("exists", "pk"), ("eq", "revision", old.revision)
-                    )
+                    if audit:
+                        self._table.transact(
+                            [self._table.put_op(self._header(new), *conditions), *audit]
+                        )
+                    else:
+                        self._table.put(self._header(new), *conditions)
                     return new
                 except ConditionFailed:
                     continue  # another writer moved the revision; re-read and re-decide
+                except TransactionRejected as error:
+                    if error.failed and error.failed[0]:
+                        continue
+                    raise PlanError("execution_storage_failed") from None
             raise PlanError("execution_conflict")
         except PlanError:
             raise
@@ -263,6 +284,7 @@ class DynamoDbExecutionRepository:
                     if before != after
                 ),
             ]
+            operations += self._audited(old, new, _TRANSACTION_ITEMS - len(operations))
             try:
                 self._table.transact(operations)
             except TransactionRejected:

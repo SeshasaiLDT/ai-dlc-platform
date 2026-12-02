@@ -142,7 +142,9 @@ class ArtifactService:
         recovery=None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         id_factory: Callable[[datetime], str] = new_sortable_id,
+        audit=None,
     ):
+        self.audit = audit
         self.workspaces, self.repository, self.bodies, self.bindings = (
             workspaces,
             repository,
@@ -305,10 +307,49 @@ class ArtifactService:
                 "revision": record.revision + 1,
             }
         )
-        return ArtifactView(artifact=self.repository.publish(published))
+        return ArtifactView(
+            artifact=self.repository.publish(
+                published, **self._audited("artifact.published", published)
+            )
+        )
 
     def _now(self) -> datetime:
         return self.clock().astimezone(UTC)
+
+    def _audited(self, action: str, record: ArtifactRecord, *, actor=None, **details) -> dict:
+        """The audit event the repository commits together with this artifact change."""
+        if self.audit is None:
+            return {}
+        from ai_dlc.application.audit.models import Actor
+
+        lineage = record.lineage
+        return {
+            "audit": (
+                self.audit.event(
+                    # The author recorded on the artifact, unless someone else is acting.
+                    actor=Actor.user(actor)
+                    if actor is not None
+                    else Actor(type="user", id=record.created_by, provider=record.created_provider),
+                    action=action,
+                    target_type="artifact",
+                    target_id=record.artifact_id,
+                    initiative_id=record.initiative_id,
+                    result="success",
+                    correlation_id=record.task_id or record.artifact_id,
+                    trace_id=lineage.trace_id if lineage else None,
+                    execution_id=lineage.execution_id if lineage else None,
+                    initiative_revision=record.initiative_revision,
+                    details={
+                        "kind": record.kind,
+                        "workspace_id": record.workspace_id,
+                        "task_id": record.task_id,
+                        "sensitivity": record.sensitivity,
+                        "size_bytes": record.size_bytes,
+                        **details,
+                    },
+                ),
+            )
+        }
 
     def _record(self, request, principal, trusted, body, artifact_id, **fields) -> ArtifactRecord:
         try:
@@ -548,7 +589,8 @@ class ArtifactService:
                 approved_by=principal.subject_id,
                 approved_provider=principal.provider,
                 approved_at=self._now(),
-            )
+            ),
+            **self._audited("artifact.approved", record, actor=principal, sha256=record.sha256),
         )
         return ArtifactView(artifact=record, approval=approval)
 
@@ -588,7 +630,10 @@ class ArtifactService:
                                 "published_at": self._now(),
                                 "revision": record.revision + 1,
                             }
-                        )
+                        ),
+                        **self._audited(
+                            "artifact.published", record, actor=principal, reconciled=True
+                        ),
                     )
                     published.append(record.artifact_id)
                 elif self._now() - record.created_at >= PENDING_GRACE:
@@ -599,7 +644,8 @@ class ArtifactService:
                                 "status": "abandoned",
                                 "revision": record.revision + 1,
                             }
-                        )
+                        ),
+                        **self._audited("artifact.abandoned", record, actor=principal),
                     )
                     abandoned.append(record.artifact_id)
                 else:

@@ -24,16 +24,16 @@ class ArtifactRepository(Protocol):
 
     def get(self, initiative_id: str, artifact_id: str) -> ArtifactRecord | None: ...
 
-    def publish(self, record: ArtifactRecord) -> ArtifactRecord:
+    def publish(self, record: ArtifactRecord, *, audit=()) -> ArtifactRecord:
         """`pending` -> `published` with its links and edges in one atomic write.
 
         Every predecessor must still be a published artifact of the same initiative.
         """
 
-    def abandon(self, record: ArtifactRecord) -> ArtifactRecord:
+    def abandon(self, record: ArtifactRecord, *, audit=()) -> ArtifactRecord:
         """`pending` -> `abandoned`. A published artifact can never be abandoned."""
 
-    def approve(self, approval: ArtifactApproval) -> ArtifactApproval:
+    def approve(self, approval: ArtifactApproval, *, audit=()) -> ArtifactApproval:
         """Write once, and only for a published artifact."""
 
     def get_approval(self, initiative_id: str, artifact_id: str) -> ArtifactApproval | None: ...

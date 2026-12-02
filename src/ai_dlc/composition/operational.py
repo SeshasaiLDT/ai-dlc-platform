@@ -9,12 +9,14 @@ from datetime import UTC, datetime
 
 from ai_dlc.adapters.artifacts.dynamodb import DynamoDbArtifactRepository
 from ai_dlc.adapters.artifacts.s3 import S3ArtifactBodyStore
+from ai_dlc.adapters.audit.dynamodb import DynamoDbAuditStore
 from ai_dlc.adapters.observability.dynamodb import DynamoDbTraceStore
 from ai_dlc.adapters.planning.dynamodb import DynamoDbPlanRepository
 from ai_dlc.adapters.s3.objects import S3ExecutionPayloadStore
 from ai_dlc.adapters.workflow.dynamodb import DynamoDbExecutionRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
 from ai_dlc.application.artifacts.service import ArtifactService
+from ai_dlc.application.audit.trail import AuditQueryService, AuditTrail, ExecutionAudit
 from ai_dlc.application.observability.metrics import (
     ExecutionMetricsObserver,
     InMemoryMetricSink,
@@ -43,6 +45,8 @@ class OperationalState:
     metrics: Metrics | None = None
     metric_queries: MetricsQueryService | None = None
     collector: PlatformCollector | None = None
+    audit: AuditTrail | None = None
+    audit_queries: AuditQueryService | None = None
 
 
 def build_operational_state(
@@ -62,6 +66,7 @@ def build_operational_state(
     metric_sinks=(),
     agent_repository=None,
     metric_initiatives=(),
+    redaction=None,
     retry_policy=None,
     plan_limits=None,
     environment: str = "runtime",
@@ -87,6 +92,12 @@ def build_operational_state(
         metrics, agents=agent_repository, approvals=approvals, initiatives=metric_initiatives
     )
     collector.sources.update(spans=lambda: tracer.dropped, metrics=lambda: metrics.dropped)
+    # State changes carry their audit event in the same DynamoDB transaction. The same
+    # trail can back the authorization, binding, registry, Gateway and approval bridges in
+    # `ai_dlc.application.audit.trail`; those are wired where those services are built.
+    audit_store = DynamoDbAuditStore(dynamodb_client, table_name)
+    audit = AuditTrail(audit_store, clock=clock, policy=redaction)
+    collector.sources["audit"] = lambda: audit.failures
     workspaces = WorkspaceService(
         contexts,
         authorization,
@@ -94,7 +105,9 @@ def build_operational_state(
         approvals=approvals,
         environment=environment,
         clock=clock,
+        audit=audit,
     )
+    audit_queries = AuditQueryService(workspaces, audit_store, clock=clock)
 
     def artifacts(recovery=None):
         # `bindings` is the ResourceBindingRegistry; `artifact_buckets` maps each binding's
@@ -108,6 +121,7 @@ def build_operational_state(
             bindings,
             recovery=recovery,
             clock=clock,
+            audit=audit,
         )
 
     if registry is None or orchestrator is None or s3_client is None or not payload_bucket:
@@ -118,6 +132,8 @@ def build_operational_state(
             metrics=metrics,
             metric_queries=MetricsQueryService(workspaces, aggregate),
             collector=collector,
+            audit=audit,
+            audit_queries=audit_queries,
         )
     planning = PlanningService(
         registry,
@@ -131,7 +147,10 @@ def build_operational_state(
         planning,
         orchestrator,
         DynamoDbExecutionRepository(
-            dynamodb_client, table_name, S3ExecutionPayloadStore(s3_client, payload_bucket)
+            dynamodb_client,
+            table_name,
+            S3ExecutionPayloadStore(s3_client, payload_bucket),
+            audit=ExecutionAudit(audit),
         ),
         policy=retry_policy,
         clock=clock,
@@ -154,4 +173,6 @@ def build_operational_state(
         metrics=metrics,
         metric_queries=MetricsQueryService(workspaces, aggregate),
         collector=collector,
+        audit=audit,
+        audit_queries=audit_queries,
     )

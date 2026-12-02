@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from ai_dlc.application.artifacts import service as artifacts
 from ai_dlc.application.artifacts.ports import ArtifactError
+from ai_dlc.application.audit import trail as audit
 from ai_dlc.application.observability import metrics_query, trace_query
 from ai_dlc.application.planning import PlanError
 from ai_dlc.application.workspace import execution
@@ -40,6 +41,7 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "task.cancel": ("tasks", workspace.TaskRef, "cancel"),
     "task.trace": ("traces", trace_query.TraceRequest, "task_trace"),
     "metrics.initiative": ("metrics", metrics_query.MetricsRequest, "initiative_metrics"),
+    "audit.list": ("audit", audit.ListAuditEvents, "list"),
     "artifact.publish": ("artifacts", artifacts.PublishArtifact, "publish"),
     "artifact.publish_step_output": (
         "artifacts",

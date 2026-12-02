@@ -1,5 +1,6 @@
 """DynamoDB workspace repository (AIDLC-61): conditional writes on the operational table."""
 
+from ai_dlc.adapters.audit.dynamodb import audit_operations
 from ai_dlc.adapters.dynamodb import keys
 from ai_dlc.adapters.dynamodb.schema import GSI1, GSI2
 from ai_dlc.adapters.dynamodb.table import (
@@ -84,21 +85,39 @@ class DynamoDbWorkspaceRepository:
             next_cursor=token,
         )
 
-    def _insert(self, item: dict) -> None:
+    def _write(self, item: dict, conditions: tuple, audit, lost: str) -> None:
+        """One conditional write. With audit events it is one transaction: the change and
+        its audit record are committed together or not at all."""
+        if not audit:
+            try:
+                self._table.put(item, *conditions)
+            except ConditionFailed:
+                raise WorkspaceError(lost) from None
+            return
         try:
-            self._table.put(item, ("not_exists", "pk"))
-        except ConditionFailed:
-            raise WorkspaceError("conflict") from None
+            self._table.transact(
+                [self._table.put_op(item, *conditions), *audit_operations(self._table, audit)]
+            )
+        except TransactionRejected as error:
+            # Only the first item carries a business condition.
+            raise WorkspaceError(
+                lost if error.failed and error.failed[0] else "workspace_storage_failed"
+            ) from None
 
-    def _replace(self, item: dict, expected_revision: int, *extra) -> None:
-        try:
-            self._table.put(item, ("exists", "pk"), ("eq", "revision", expected_revision), *extra)
-        except ConditionFailed:
-            raise WorkspaceError("stale_revision") from None
+    def _insert(self, item: dict, audit=()) -> None:
+        self._write(item, (("not_exists", "pk"),), audit, "conflict")
+
+    def _replace(self, item: dict, expected_revision: int, *extra, audit=()) -> None:
+        self._write(
+            item,
+            (("exists", "pk"), ("eq", "revision", expected_revision), *extra),
+            audit,
+            "stale_revision",
+        )
 
     @_guard
-    def create_workspace(self, workspace):
-        self._insert(self._workspace_item(workspace))
+    def create_workspace(self, workspace, *, audit=()):
+        self._insert(self._workspace_item(workspace), audit)
         return workspace
 
     @_guard
@@ -106,8 +125,8 @@ class DynamoDbWorkspaceRepository:
         return self._load(Workspace, keys.workspace_pk(initiative_id, workspace_id), keys.META)
 
     @_guard
-    def update_workspace(self, workspace, *, expected_revision):
-        self._replace(self._workspace_item(workspace), expected_revision)
+    def update_workspace(self, workspace, *, expected_revision, audit=()):
+        self._replace(self._workspace_item(workspace), expected_revision, audit=audit)
         return workspace
 
     @_guard
@@ -216,8 +235,8 @@ class DynamoDbWorkspaceRepository:
         )
 
     @_guard
-    def create_task(self, task):
-        self._insert(self._task_item(task))
+    def create_task(self, task, *, audit=()):
+        self._insert(self._task_item(task), audit)
         return task
 
     @_guard
@@ -227,12 +246,12 @@ class DynamoDbWorkspaceRepository:
         )
 
     @_guard
-    def update_task(self, task, *, expected_revision, reference=None):
+    def update_task(self, task, *, expected_revision, reference=None, audit=()):
         # The projected execution revision is monotonic even for a writer holding a fresh
         # task revision, so a slow worker cannot publish an older execution state.
         monotonic = ("le", "execution_revision", task.execution_revision)
         if reference is None:
-            self._replace(self._task_item(task), expected_revision, monotonic)
+            self._replace(self._task_item(task), expected_revision, monotonic, audit=audit)
             return task
         if (reference.initiative_id, reference.workspace_id, reference.task_id) != (
             task.initiative_id,
@@ -258,6 +277,7 @@ class DynamoDbWorkspaceRepository:
                         ),
                         ("not_exists", "pk"),
                     ),
+                    *audit_operations(self._table, audit),
                 ]
             )
         except TransactionRejected as error:
@@ -283,14 +303,15 @@ class DynamoDbWorkspaceRepository:
         )
 
     @_guard
-    def link_approval(self, link):
+    def link_approval(self, link, *, audit=()):
         self._insert(
             self._item(
                 keys.workspace_pk(link.initiative_id, link.workspace_id),
                 keys.approval_link_sk(link.task_id, link.approval_id),
                 "approval_link",
                 link,
-            )
+            ),
+            audit,
         )
         return link
 

@@ -68,6 +68,8 @@ class Dependencies:
     artifacts: object | None = None
     traces: object | None = None
     metrics: object | None = None
+    # AuditQueryService: read-only. No operation changes or removes an audit event.
+    audit: object | None = None
     # Optional Tracer: one `api.request` span per authenticated invocation.
     tracer: object | None = None
 

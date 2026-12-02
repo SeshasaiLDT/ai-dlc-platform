@@ -558,6 +558,31 @@
         "Statistic": "Maximum"
       }
     },
+    "TelemetryDroppedAudit": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "AlarmDescription": "The audit telemetry path is dropping data.",
+        "Namespace": "AIDLC/Platform",
+        "MetricName": "telemetry.dropped",
+        "Dimensions": [
+          {
+            "Name": "source",
+            "Value": "audit"
+          }
+        ],
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "AlarmActions": [
+          {
+            "Ref": "AlarmTopicArn"
+          }
+        ],
+        "Statistic": "Maximum"
+      }
+    },
     "Dashboard": {
       "Type": "AWS::CloudWatch::Dashboard",
       "Properties": {

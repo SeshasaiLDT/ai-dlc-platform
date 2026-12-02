@@ -1,5 +1,6 @@
 """DynamoDB artifact metadata (AIDLC-63). Bodies are never stored here."""
 
+from ai_dlc.adapters.audit.dynamodb import audit_operations
 from ai_dlc.adapters.dynamodb import keys
 from ai_dlc.adapters.dynamodb.schema import GSI1
 from ai_dlc.adapters.dynamodb.table import (
@@ -80,7 +81,7 @@ class DynamoDbArtifactRepository:
         return ArtifactRecord.model_validate_json(item["doc"]) if item else None
 
     @_guard
-    def publish(self, record, *, extra=()):
+    def publish(self, record, *, extra=(), audit=()):
         if record.status != "published":
             raise ArtifactError("conflict")
         table, initiative = self._table, record.initiative_id
@@ -161,6 +162,7 @@ class DynamoDbArtifactRepository:
                     table.check_op(ancestor, keys.ARTIFACT_APPROVAL, ("exists", "pk"))
                 )
         operations.extend(extra)
+        operations.extend(audit_operations(table, audit))
         try:
             table.transact(operations)
         except TransactionRejected:
@@ -168,7 +170,7 @@ class DynamoDbArtifactRepository:
         return record
 
     @_guard
-    def abandon(self, record, *, extra=()):
+    def abandon(self, record, *, extra=(), audit=()):
         if record.status != "abandoned":
             raise ArtifactError("conflict")
         try:
@@ -178,6 +180,7 @@ class DynamoDbArtifactRepository:
                         self._meta(record), ("exists", "pk"), ("eq", "status", "pending")
                     ),
                     *extra,
+                    *audit_operations(self._table, audit),
                 ]
             )
         except TransactionRejected:
@@ -185,7 +188,7 @@ class DynamoDbArtifactRepository:
         return record
 
     @_guard
-    def approve(self, approval, *, extra=()):
+    def approve(self, approval, *, extra=(), audit=()):
         pk = keys.artifact_pk(approval.initiative_id, approval.artifact_id)
         try:
             self._table.transact(
@@ -202,6 +205,7 @@ class DynamoDbArtifactRepository:
                         ("not_exists", "pk"),
                     ),
                     *extra,
+                    *audit_operations(self._table, audit),
                 ]
             )
         except TransactionRejected as error:

@@ -348,7 +348,7 @@ def alarms_template() -> dict:
                     {"source": source},
                     stat="Maximum",
                 )
-                for source in ("spans", "metrics", "observers")
+                for source in ("spans", "metrics", "observers", "audit")
             },
             "Dashboard": {
                 "Type": "AWS::CloudWatch::Dashboard",

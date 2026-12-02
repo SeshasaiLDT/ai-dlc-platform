@@ -394,7 +394,8 @@ def test_storage_failures_fail_closed_without_leaking_provider_detail():
     w = World()
     created = w.create()
     for operation, call in (
-        ("put_item", lambda: w.create()),
+        # With the audit trail wired, a create is one transaction with its audit event.
+        ("transact_write_items" if w.service.audit else "put_item", lambda: w.create()),
         ("get_item", lambda: w.service.open(WorkspaceRef(**ref(created)), OWNER)),
         ("query", lambda: w.service.list(ListWorkspaces(initiative_id=AID), OWNER)),
     ):
