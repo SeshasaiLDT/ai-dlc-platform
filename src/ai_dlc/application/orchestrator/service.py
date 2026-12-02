@@ -46,6 +46,8 @@ class DispatchLineage(ContractModel):
     trace_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
     session_id: str = Field(min_length=1)
+    # Trace parent for the dispatch span. Never sent on the A2A wire.
+    parent_span_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,7 +70,9 @@ class Orchestrator:
         timeout_seconds: float = 30,
         readiness_policy=None,
         clock: Callable = lambda: datetime.now(UTC),
+        tracer=None,
     ):
+        self.tracer = tracer
         if not 0 < timeout_seconds <= 3600:
             raise ValueError("timeout must be in (0, 3600]")
         self.readiness_policy = readiness_policy or getattr(registry, "policy", ReadinessPolicy())
@@ -96,6 +100,33 @@ class Orchestrator:
         ).result
 
     async def dispatch(
+        self,
+        request: SingleAgentRequest,
+        principal: Principal,
+        lineage: DispatchLineage,
+        **options,
+    ) -> DispatchOutcome:
+        """`_dispatch`, timed as one `a2a.dispatch` span when a tracer is configured."""
+        if self.tracer is None:
+            return await self._dispatch(request, principal, lineage, **options)
+        start, outcome = self.clock(), None
+        try:
+            outcome = await self._dispatch(request, principal, lineage, **options)
+            return outcome
+        finally:
+            mode = (
+                "send"
+                if options.get("remote_task_id") is None
+                else "cancel"
+                if options.get("cancel_remote")
+                else "reconcile"
+            )
+            try:
+                self.tracer.dispatch(lineage, request, start, outcome, mode=mode)
+            except Exception:  # noqa: S110 - telemetry must not affect dispatch
+                pass
+
+    async def _dispatch(
         self,
         request: SingleAgentRequest,
         principal: Principal,

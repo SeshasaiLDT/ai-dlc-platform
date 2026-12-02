@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 
 from ai_dlc.application.agent_harness import ExecutionError, ExecutionStatus, Invocation
 from ai_dlc.application.gateway.context import AuthenticatedRuntimeSelection
+from ai_dlc.application.observability.ids import attempt_span_id
 from ai_dlc.application.orchestrator.service import (
     DispatchLineage,
     DispatchTrackingError,
@@ -38,17 +39,38 @@ class RecoveryService:
         clock=lambda: datetime.now(UTC),
         lease_seconds=10,
         poll_seconds=0.1,
+        observer=None,
     ):
         if not 0 < poll_seconds <= lease_seconds / 3 or not 0 < lease_seconds <= 60:
             raise ValueError("bounded polling must be shorter than lease")
         self.planning, self.orchestrator, self.repository = planning, orchestrator, repository
         self.policy = policy or RetryPolicy()
         self.clock, self.lease_seconds, self.poll_seconds = clock, lease_seconds, poll_seconds
+        # Optional observers of *committed* transitions (tracing, metrics). They are told
+        # after the write and can never change or fail it.
+        self.observers = (
+            tuple(observer)
+            if isinstance(observer, list | tuple)
+            else ((observer,) if observer is not None else ())
+        )
+
+    observer_failures = 0
+
+    def _notify(self, event: str, *args) -> None:
+        for observer in self.observers:
+            handler = getattr(observer, event, None)
+            if handler is None:
+                continue
+            try:
+                handler(*args)
+            except Exception:
+                # Telemetry must not affect execution, but a broken observer stays visible.
+                self.observer_failures += 1
 
     def start(self, request: StartExecution, principal):
         plan = self.planning.load_for_execution(request.plan_id, request.initiative_id, principal)
         now, execution_id = self.clock(), uuid4().hex
-        return self.repository.create(
+        record = self.repository.create(
             ExecutionRecord(
                 execution_id=execution_id,
                 plan_id=plan.plan_id,
@@ -72,6 +94,9 @@ class RecoveryService:
                 ),
             )
         )
+        # An idempotent repeat returns the earlier execution: reported as not newly created.
+        self._notify("execution_admitted", record, record.execution_id == execution_id)
+        return record
 
     def status(self, request: ExecutionRequest, principal):
         # Membership of the requested initiative first: a caller outside it learns nothing,
@@ -102,10 +127,12 @@ class RecoveryService:
         return record
 
     async def cancel(self, request, principal):
-        self.status(request, principal)
-        self.repository.cancel(
+        before = self.status(request, principal)
+        after = self.repository.cancel(
             request.execution_id, self.clock(), initiative_id=request.initiative_id
         )
+        if after is not None:
+            self._notify("execution_cancel_requested", before, after)
         # A live worker observes intent via its bounded persisted-state monitor.
         try:
             return await self.resume(request, principal)
@@ -133,10 +160,13 @@ class RecoveryService:
             if merged.cancel_requested and merged.state == "succeeded":
                 merged = merged.model_copy(update={"cancellation": "completed"})
             try:
-                return self.repository.save(merged, token, self.clock())
+                saved = self.repository.save(merged, token, self.clock())
             except PlanError as error:
                 if error.code != "execution_conflict":
                     raise
+                continue
+            self._notify("execution_saved", current, saved)
+            return saved
         raise PlanError("execution_conflict")
 
     async def resume(self, request: ExecutionRequest, principal):
@@ -395,6 +425,10 @@ class RecoveryService:
 
     def _lineage(self, record, item):
         return DispatchLineage(
+            # The attempt span this call belongs to; derived from persisted identifiers.
+            parent_span_id=attempt_span_id(record.trace_id, item.task_id, item.attempts[-1].number)
+            if item.attempts
+            else None,
             request_id=record.request_id,
             correlation_id=record.correlation_id,
             trace_id=record.trace_id,

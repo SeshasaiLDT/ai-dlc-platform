@@ -150,3 +150,7 @@ large step payloads to S3, and links workspace tasks to plans and executions.
 The [artifact and evidence registry](docs/architecture/artifact-registry.md)
 keeps immutable artifact metadata, provenance and lineage in DynamoDB and
 canonical bodies in S3, resolved only through Resource Bindings.
+
+[Distributed tracing and correlation](docs/architecture/tracing.md) describes
+the identifiers, span sources, redaction rules, structured logs and the
+UI-facing `task.trace` contract.

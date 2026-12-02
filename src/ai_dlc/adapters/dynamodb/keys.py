@@ -108,6 +108,14 @@ def successor_sk(artifact_id: str = "") -> str:
     return f"SUCC#{_id(artifact_id) if artifact_id else ''}"
 
 
+def trace_pk(initiative_id: str, trace_id: str) -> str:
+    return f"{initiative(initiative_id)}#TRACE#{_id(trace_id)}"
+
+
+def span_sk(start: datetime | None = None, span_id: str = "") -> str:
+    return "SPAN#" if start is None else f"SPAN#{timestamp(start)}#{_id(span_id)}"
+
+
 def timestamp(instant: datetime) -> str:
     """Fixed-width UTC text that sorts chronologically."""
     if instant.tzinfo is None:

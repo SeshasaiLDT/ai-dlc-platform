@@ -9,11 +9,14 @@ from datetime import UTC, datetime
 
 from ai_dlc.adapters.artifacts.dynamodb import DynamoDbArtifactRepository
 from ai_dlc.adapters.artifacts.s3 import S3ArtifactBodyStore
+from ai_dlc.adapters.observability.dynamodb import DynamoDbTraceStore
 from ai_dlc.adapters.planning.dynamodb import DynamoDbPlanRepository
 from ai_dlc.adapters.s3.objects import S3ExecutionPayloadStore
 from ai_dlc.adapters.workflow.dynamodb import DynamoDbExecutionRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
 from ai_dlc.application.artifacts.service import ArtifactService
+from ai_dlc.application.observability.trace_query import TraceQueryService
+from ai_dlc.application.observability.tracing import ExecutionTraceObserver, Tracer
 from ai_dlc.application.planning import PlanningService
 from ai_dlc.application.workflow.recovery import RecoveryService
 from ai_dlc.application.workspace.execution import TaskExecutionService
@@ -27,6 +30,8 @@ class OperationalState:
     recovery: RecoveryService | None = None
     tasks: TaskExecutionService | None = None
     artifacts: ArtifactService | None = None
+    tracer: Tracer | None = None
+    traces: TraceQueryService | None = None
 
 
 def build_operational_state(
@@ -42,6 +47,7 @@ def build_operational_state(
     payload_bucket: str | None = None,
     bindings=None,
     artifact_buckets=None,
+    span_sinks=(),
     retry_policy=None,
     plan_limits=None,
     environment: str = "runtime",
@@ -54,6 +60,10 @@ def build_operational_state(
     recovery and task execution on shared DynamoDB state. Without them only the workspace
     service is built; the host then answers 503 for execution operations.
     """
+    # Spans go to the trace store (for the workspace trace view) and to any extra sinks,
+    # for example SpanLogSink for structured logs or an exporter to a tracing backend.
+    trace_store = DynamoDbTraceStore(dynamodb_client, table_name)
+    tracer = Tracer(trace_store, *span_sinks, clock=clock)
     workspaces = WorkspaceService(
         contexts,
         authorization,
@@ -78,7 +88,7 @@ def build_operational_state(
         )
 
     if registry is None or orchestrator is None or s3_client is None or not payload_bucket:
-        return OperationalState(workspaces=workspaces, artifacts=artifacts())
+        return OperationalState(workspaces=workspaces, artifacts=artifacts(), tracer=tracer)
     planning = PlanningService(
         registry,
         contexts,
@@ -96,11 +106,18 @@ def build_operational_state(
         policy=retry_policy,
         clock=clock,
         poll_seconds=poll_seconds,
+        observer=[ExecutionTraceObserver(tracer)],
     )
+    # Dispatch spans come from the orchestrator the deployment built; give it the tracer
+    # unless it was constructed with one.
+    if getattr(orchestrator, "tracer", None) is None:
+        orchestrator.tracer = tracer
     return OperationalState(
         workspaces=workspaces,
         planning=planning,
         recovery=recovery,
         tasks=TaskExecutionService(workspaces, planning, recovery, clock=clock),
         artifacts=artifacts(recovery),
+        tracer=tracer,
+        traces=TraceQueryService(workspaces, recovery, trace_store),
     )
