@@ -96,6 +96,10 @@ def artifact_pk(initiative_id: str, artifact_id: str) -> str:
     return f"{initiative(initiative_id)}#ART#{_id(artifact_id)}"
 
 
+def artifact_pending_gsi1pk(initiative_id: str) -> str:
+    return f"{initiative(initiative_id)}#ARTPENDING"
+
+
 def predecessor_sk(artifact_id: str = "") -> str:
     return f"PRED#{_id(artifact_id) if artifact_id else ''}"
 

@@ -53,6 +53,7 @@ class Dependencies:
     # Epic AIDLC-8 operational services; each absent service answers 503 for its operations.
     workspaces: object | None = None
     tasks: object | None = None
+    artifacts: object | None = None
 
 
 class RuntimeApp:

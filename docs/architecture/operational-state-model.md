@@ -112,6 +112,7 @@ revision 6 authorization and keeps reporting that it was admitted under 4.
 | 18 | List artifacts of a workspace or of one task | `Query` base, `ARTIFACT#` / `TASKART#<task>#` |
 | 19 | Walk artifact predecessors / successors | `Query` `PRED#` / `SUCC#` in the artifact partition |
 | 20 | Publish an artifact and its edges atomically | conditional `TransactWriteItems` |
+| 20a | Find unfinished (`pending`) artifact publications of an initiative | `Query` GSI1 `INIT#i#ARTPENDING`, sparse |
 | 21 | Append an audit event, optionally with the action it audits | conditional put or same transaction |
 | 22 | Read audit events of an initiative for a day, in time order | `Query` base, day partition |
 | 23 | Read audit events about one target | `Query` GSI2 |
@@ -145,7 +146,7 @@ holding the validated contract model. Attributes used by conditions or keys
 | Execution step checkpoint | `INIT#i#EXEC#e` | `STEP#<index:03d>` | — | — |
 | Execution → task reference | `INIT#i#EXEC#e` | `TASKREF` | — | — |
 | Execution uniqueness marker | `INIT#i#EXECREQ#<provider>#<principal>` | `<idempotency_key>` | — | — |
-| Artifact metadata | `INIT#i#ART#a` | `META` | — | — |
+| Artifact metadata | `INIT#i#ART#a` | `META` | `INIT#i#ARTPENDING` / `<created>#a` while `pending` only | — |
 | Artifact predecessor edge | `INIT#i#ART#a` | `PRED#<predecessor>` | — | — |
 | Artifact successor edge | `INIT#i#ART#<predecessor>` | `SUCC#a` | — | — |
 | Artifact approval | `INIT#i#ART#a` | `APPROVAL` | — | — |

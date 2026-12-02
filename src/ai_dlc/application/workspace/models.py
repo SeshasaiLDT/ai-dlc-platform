@@ -178,6 +178,10 @@ class ArtifactLink(ContractModel):
     task_id: Identifier | None = None
     kind: str = Field(min_length=1)
     created_at: datetime
+    # Copied from the artifact so a listing can withhold restricted entries without a lookup.
+    sensitivity: Literal["standard", "restricted"] = "standard"
+    created_by: str | None = None
+    created_provider: str | None = None
 
 
 class TaskReference(ContractModel):

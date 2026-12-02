@@ -34,6 +34,8 @@ VIEWER = Principal("viewer-user", "test")
 ADMIN = Principal("admin-user", "test")
 OUTSIDER = Principal("outsider-user", "test")
 BOTH = Principal("both-user", "test")
+# A member whose role grants nothing at all.
+ANALYST = Principal("analyst-user", "test")
 
 
 class TickingClock:
@@ -51,13 +53,13 @@ class TickingClock:
 
 
 class OperationalWorld:
-    def __init__(self):
+    def __init__(self, profiles=(A, B)):
         self.clock = TickingClock()
         self.client = LocalDynamoDbClient(table_definition(TABLE))
         self.initiatives = InitiativeRegistry(
             InMemoryInitiativeRepository(), InMemoryRegistryEventSink()
         )
-        for profile in (A, B):
+        for profile in profiles:
             self.initiatives.create(profile)
         a, b = A.initiative.id, B.initiative.id
         self.memberships = InMemoryMembershipRepository(
@@ -69,6 +71,7 @@ class OperationalWorld:
                 InitiativeMembership(OUTSIDER.subject_id, b, (Role.DEVELOPER,)),
                 InitiativeMembership(BOTH.subject_id, a, (Role.DEVELOPER,)),
                 InitiativeMembership(BOTH.subject_id, b, (Role.DEVELOPER,)),
+                InitiativeMembership(ANALYST.subject_id, a, (Role.ANALYST,)),
             )
         )
         self.roles = RolePolicy(

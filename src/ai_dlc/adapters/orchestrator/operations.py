@@ -8,6 +8,8 @@ import inspect
 
 from pydantic import ValidationError
 
+from ai_dlc.application.artifacts import service as artifacts
+from ai_dlc.application.artifacts.ports import ArtifactError
 from ai_dlc.application.planning import PlanError
 from ai_dlc.application.workspace import execution
 from ai_dlc.application.workspace import service as workspace
@@ -35,6 +37,19 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "task.status": ("tasks", workspace.TaskRef, "status"),
     "task.resume": ("tasks", workspace.TaskRef, "resume"),
     "task.cancel": ("tasks", workspace.TaskRef, "cancel"),
+    "artifact.publish": ("artifacts", artifacts.PublishArtifact, "publish"),
+    "artifact.publish_step_output": (
+        "artifacts",
+        artifacts.PublishStepOutput,
+        "publish_step_output",
+    ),
+    "artifact.get": ("artifacts", artifacts.ArtifactRef, "get"),
+    "artifact.body": ("artifacts", artifacts.ArtifactRef, "body"),
+    "artifact.lineage": ("artifacts", artifacts.ArtifactRef, "lineage"),
+    "artifact.approve": ("artifacts", artifacts.ArtifactRef, "approve"),
+    "artifact.list": ("artifacts", workspace.ListWorkspaceItems, "list_workspace"),
+    "artifact.list_task": ("artifacts", workspace.ListTaskItems, "list_task"),
+    "artifact.reconcile": ("artifacts", artifacts.ReconcileArtifacts, "reconcile"),
 }
 
 
@@ -67,7 +82,7 @@ async def dispatch(dependencies, payload: dict, principal) -> tuple[int, dict]:
         result = getattr(service, method)(request, principal)
         if inspect.isawaitable(result):
             result = await result
-    except (WorkspaceError, PlanError) as error:
+    except (WorkspaceError, PlanError, ArtifactError) as error:
         return error_status(error.code), {"error": error.code}
     except (ValidationError, ValueError):
         return 400, {"error": "invalid_request"}

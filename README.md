@@ -146,3 +146,7 @@ injected client.
 [Durable task execution state](docs/architecture/durable-task-execution.md)
 moves the AIDLC-57 execution contracts onto shared DynamoDB state, offloads
 large step payloads to S3, and links workspace tasks to plans and executions.
+
+The [artifact and evidence registry](docs/architecture/artifact-registry.md)
+keeps immutable artifact metadata, provenance and lineage in DynamoDB and
+canonical bodies in S3, resolved only through Resource Bindings.

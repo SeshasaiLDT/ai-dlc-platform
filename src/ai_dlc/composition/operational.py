@@ -7,10 +7,13 @@ clients with its own credentials and passes them in; tests pass the local double
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from ai_dlc.adapters.artifacts.dynamodb import DynamoDbArtifactRepository
+from ai_dlc.adapters.artifacts.s3 import S3ArtifactBodyStore
 from ai_dlc.adapters.planning.dynamodb import DynamoDbPlanRepository
 from ai_dlc.adapters.s3.objects import S3ExecutionPayloadStore
 from ai_dlc.adapters.workflow.dynamodb import DynamoDbExecutionRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
+from ai_dlc.application.artifacts.service import ArtifactService
 from ai_dlc.application.planning import PlanningService
 from ai_dlc.application.workflow.recovery import RecoveryService
 from ai_dlc.application.workspace.execution import TaskExecutionService
@@ -23,6 +26,7 @@ class OperationalState:
     planning: PlanningService | None = None
     recovery: RecoveryService | None = None
     tasks: TaskExecutionService | None = None
+    artifacts: ArtifactService | None = None
 
 
 def build_operational_state(
@@ -36,6 +40,8 @@ def build_operational_state(
     orchestrator=None,
     s3_client=None,
     payload_bucket: str | None = None,
+    bindings=None,
+    artifact_buckets=None,
     retry_policy=None,
     plan_limits=None,
     environment: str = "runtime",
@@ -56,8 +62,23 @@ def build_operational_state(
         environment=environment,
         clock=clock,
     )
+
+    def artifacts(recovery=None):
+        # `bindings` is the ResourceBindingRegistry; `artifact_buckets` maps each binding's
+        # bucket alias to this deployment's bucket name.
+        if bindings is None or s3_client is None or not artifact_buckets:
+            return None
+        return ArtifactService(
+            workspaces,
+            DynamoDbArtifactRepository(dynamodb_client, table_name),
+            S3ArtifactBodyStore(s3_client, artifact_buckets),
+            bindings,
+            recovery=recovery,
+            clock=clock,
+        )
+
     if registry is None or orchestrator is None or s3_client is None or not payload_bucket:
-        return OperationalState(workspaces=workspaces)
+        return OperationalState(workspaces=workspaces, artifacts=artifacts())
     planning = PlanningService(
         registry,
         contexts,
@@ -81,4 +102,5 @@ def build_operational_state(
         planning=planning,
         recovery=recovery,
         tasks=TaskExecutionService(workspaces, planning, recovery, clock=clock),
+        artifacts=artifacts(recovery),
     )
