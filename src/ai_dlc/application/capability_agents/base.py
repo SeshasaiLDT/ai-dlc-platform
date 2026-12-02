@@ -61,6 +61,9 @@ class Bound:
 
     tools: ToolProvider
     model: ModelProvider
+    # The trusted initiative profile and revision the tools were bound with.
+    profile: Any = None
+    initiative_revision: int | None = None
     # Anything else a specific agent needs (artifact reader, workspace control, approvals ...).
     extras: Any = None
 
@@ -177,6 +180,12 @@ class CapabilityAgent:
     def review_round_start(self, parsed: CapabilityInput) -> int:
         return 0
 
+    def check_draft(
+        self, draft: Draft, outcome: LoopOutcome, context: AgentContext
+    ) -> tuple[str, ...]:
+        """Capability-specific checks on a draft, as problems to send back to the model."""
+        return ()
+
     # -- lifecycle -------------------------------------------------------------------------
 
     async def execute(self, request: Invocation, *, context: AgentContext) -> ExecutionResult:
@@ -266,6 +275,9 @@ class CapabilityAgent:
                     f"unknown evidence IDs {unknown[:5]}; valid IDs: {sorted(known) or 'none yet'}",
                 )
             )
+        problems = self.check_draft(draft, outcome, context)
+        if problems:
+            return FinalCheck(problems=problems)
         try:
             self._assemble(draft, outcome, context, settings, governor)
         except ValidationError as error:

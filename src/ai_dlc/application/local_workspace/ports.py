@@ -8,6 +8,8 @@ from ai_dlc.application.resource_bindings import GitRepositoryBinding
 
 from .models import (
     CommitResult,
+    FileContent,
+    FileList,
     LocalDiff,
     LocalStatus,
     PatchResult,
@@ -50,6 +52,14 @@ class WorkspaceExecutor(Protocol):
     def status(self, record: WorkspaceRecord, timeout_seconds: float) -> LocalStatus: ...
 
     def diff(self, record: WorkspaceRecord, timeout_seconds: float) -> LocalDiff: ...
+
+    def list_files(
+        self, record: WorkspaceRecord, prefix: str | None, timeout_seconds: float
+    ) -> FileList: ...
+
+    def read_file(
+        self, record: WorkspaceRecord, path: str, timeout_seconds: float
+    ) -> FileContent: ...
 
     def apply_patch(
         self, record: WorkspaceRecord, patch: str, timeout_seconds: float

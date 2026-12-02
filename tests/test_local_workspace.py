@@ -641,7 +641,7 @@ def test_exact_local_policy_denial_stops_executor(tmp_path):
 
 def test_public_schemas_no_shell_path_credentials_or_handoff():
     definitions = LocalWorkspaceToolHandler.definitions()
-    assert len(definitions) == 9
+    assert len(definitions) == 11  # nine original operations plus read-only list/read
     schema = str(definitions).lower()
     for forbidden in (
         "workspace_path",
@@ -680,3 +680,74 @@ def test_audit_failure_blocks_result(world):
             context=world.context(),
         )
     assert world.handoffs.handoffs == ()
+
+
+# --- read-only inspection (list_files / read_file), added for the capability agents -----------
+
+
+def test_list_and_read_files_are_read_only_bounded_and_path_free(world):
+    assert call(world, "prepare")["outcome"] == "success"
+    listed = call(world, "list_files")
+    assert listed["outcome"] == "success"
+    assert set(listed["data"]["files"]) >= {"README.md", "build.py", "test.py"}
+    assert not listed["data"]["truncated"]
+    only = call(world, "list_files", {"repository_id": "repo-a", "prefix": "README.md"})
+    assert only["data"]["files"] == ["README.md"]
+    read = call(world, "read_file", {"repository_id": "repo-a", "path": "README.md"})
+    assert read["data"]["content"] == "before\n" and read["data"]["truncated"] is False
+    text = str(listed) + str(read)
+    assert str(world.manager.get(world.key(), USER.subject_id).root) not in text
+    assert call(world, "status")["data"]["clean"] is True  # reading changed nothing
+
+
+def test_read_file_rejects_traversal_symlinks_binary_and_unknown_paths(world):
+    call(world, "prepare")
+    root = world.manager.get(world.key(), USER.subject_id).root
+    (root / "link.md").symlink_to("/etc/hosts")
+    (root / "blob.bin").write_bytes(b"\x00\x01\x02")
+    for path in ("../outside", "/etc/passwd", ".git/config", "link.md", "blob.bin", "missing.md"):
+        result = call(world, "read_file", {"repository_id": "repo-a", "path": path})
+        assert result["outcome"] == "error", path
+        assert "root" not in result["error"]["message"].lower()
+    for prefix in ("../x", "/abs", ".git"):
+        result = call(world, "list_files", {"repository_id": "repo-a", "prefix": prefix})
+        assert result["outcome"] == "error", prefix
+
+
+def test_read_file_is_truncated_at_the_byte_bound(world):
+    call(world, "prepare")
+    root = world.manager.get(world.key(), USER.subject_id).root
+    (root / "big.txt").write_text("a" * 40000)
+    result = call(world, "read_file", {"repository_id": "repo-a", "path": "big.txt"})
+    assert len(result["data"]["content"]) == 16384 and result["data"]["truncated"] is True
+    assert result["data"]["size_bytes"] == 40000
+
+
+def test_read_operations_need_a_prepared_workspace_and_exact_policy(tmp_path):
+    (tmp_path / "workspaces").mkdir()
+    policies = tuple(
+        ToolPolicy(
+            A.initiative.id,
+            operation,
+            ToolPolicyEffect.DENY
+            if operation is GitOperation.LOCAL_READ_FILE
+            else ToolPolicyEffect.ALLOW,
+        )
+        for operation in POLICY_OPERATIONS.values()
+    )
+    world = World(tmp_path, profiles=(A,), policies=policies)
+    unprepared = call(world, "list_files")
+    assert unprepared["error"]["code"] == "WORKSPACE_NOT_FOUND"
+    call(world, "prepare")
+    assert call(world, "list_files")["outcome"] == "success"
+    denied = call(world, "read_file", {"repository_id": "repo-a", "path": "README.md"})
+    assert denied["error"]["code"] == "PERMISSION_DENIED"
+    other_task = call(world, "list_files", context=world.context(task="task-two"))
+    assert other_task["error"]["code"] == "WORKSPACE_NOT_FOUND"  # task isolation holds
+
+
+def test_read_operations_are_audited(world):
+    call(world, "prepare")
+    call(world, "read_file", {"repository_id": "repo-a", "path": "README.md"})
+    event = world.audit.events[-1]
+    assert (event.operation, event.outcome) == ("read_file", "success")

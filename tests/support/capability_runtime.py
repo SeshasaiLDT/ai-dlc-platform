@@ -168,11 +168,15 @@ def make_services(
     extras=None,
     max_context_tokens=60000,
     review_ceiling=None,
+    bind=None,
 ):
     retry = RetryPolicy(max_attempts=2, base_delay_seconds=0.001, max_delay_seconds=0.002)
     return AgentServices(
-        bind=lambda context: Bound(
-            tools=tools(context) if callable(tools) else tools, model=model, extras=extras
+        bind=bind
+        or (
+            lambda context: Bound(
+                tools=tools(context) if callable(tools) else tools, model=model, extras=extras
+            )
         ),
         assembler=ContextAssembler(
             ModelCapability(

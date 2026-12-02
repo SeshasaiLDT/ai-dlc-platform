@@ -132,3 +132,21 @@ API, data, upstream, downstream, operational and documentation impact.
   evidence ledger.
 - **Partial results** (a limit was reached) mark every dimension `not_assessed` and keep the
   evidence already gathered.
+
+## Code Analysis agent (AIDLC-70)
+
+`CodeAnalysisAgent` is read-only: it inspects affected repositories, modules, files, dependencies,
+tests, complexity and risks in a real isolated task workspace.
+
+- **Workspace.** It uses the governed local workspace (`LocalWorkspaceToolProvider`, a harness
+  `ToolProvider` over `GovernedWorkspaceService`). Two new read-only operations, `list_files` and
+  `read_file`, were added (policy operations `LOCAL_LIST_FILES` and `LOCAL_READ_FILE`, READ risk).
+  They list tracked files and read bounded (16 KiB) text from a contained path. Traversal,
+  absolute paths, `.git`, symlinks and binary files are refused, and no host path is returned.
+- **Read-only by construction.** Patch, build, test, checkout, commit and cleanup tools are never
+  offered to this agent. A test confirms the workspace and source repository stay unchanged.
+- **Grounded claims.** An affected file must appear in evidence the agent cited, and its repository
+  must be authorized, otherwise the draft is sent back for repair.
+- **Language and build metadata** come from the initiative profile (build profiles), not from the
+  model or the request. A different language needs only different configuration.
+- **Isolation.** Workspaces are keyed by initiative, workspace and task; another task cannot read them.

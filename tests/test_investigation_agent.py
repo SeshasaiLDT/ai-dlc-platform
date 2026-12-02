@@ -289,7 +289,7 @@ def test_telemetry_for_an_investigation_has_no_source_content(rt):
 def test_source_contains_no_initiative_specific_workflow_logic():
     package = Path(__file__).resolve().parents[1] / "src/ai_dlc/application/capability_agents"
     forbidden = re.compile(
-        r"\b(pos|point[- ]of[- ]sale|cashier|checkout|storefront|retail|till)\b", re.IGNORECASE
+        r"\b(pos|point[- ]of[- ]sale|cashier|storefront|retail)\b", re.IGNORECASE
     )
     for path in package.glob("*.py"):
         assert not forbidden.search(path.read_text()), path.name

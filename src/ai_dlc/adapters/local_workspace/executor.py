@@ -5,6 +5,8 @@ from pathlib import Path
 
 from ai_dlc.application.local_workspace.models import (
     CommitResult,
+    FileContent,
+    FileList,
     LocalDiff,
     LocalStatus,
     PatchResult,
@@ -22,6 +24,8 @@ _MAX_DIFF_FILES = 100
 _MAX_PATCH_BYTES = 65536
 _MAX_DIFF_PATCH_BYTES = 32768
 _MAX_FILE_PATCH_BYTES = 4096
+_MAX_LISTED_FILES = 200
+_MAX_READ_BYTES = 16384
 
 
 def contained_path(record: WorkspaceRecord, relative: str, *, allow_missing: bool = False) -> Path:
@@ -168,6 +172,48 @@ class SubprocessWorkspaceExecutor:
             omitted_file_count=omitted,
             truncated=omitted > 0,
             clean=total == 0,
+        )
+
+    def list_files(
+        self, record: WorkspaceRecord, prefix: str | None, timeout_seconds: float
+    ) -> FileList:
+        """Tracked files only, from Git's index; the prefix is a validated relative path."""
+        if prefix is not None:
+            contained_path(record, prefix)
+        args = ("ls-files", "-z", "--", prefix) if prefix else ("ls-files", "-z")
+        result = self._git(record, args, timeout_seconds, limit=1048576)
+        self._ok(result)
+        if result.stdout_truncated:
+            raise WorkspaceFailure("EXECUTION_FAILED")
+        names = result.stdout.rstrip("\0").split("\0") if result.stdout else []
+        names = [name for name in names if valid_relative_path(name)]
+        selected = names[:_MAX_LISTED_FILES]
+        return FileList(
+            repository_id=record.key.repository_id,
+            files=tuple(selected),
+            omitted_file_count=len(names) - len(selected),
+            truncated=len(names) > len(selected),
+        )
+
+    def read_file(self, record: WorkspaceRecord, path: str, timeout_seconds: float) -> FileContent:
+        """A contained regular text file, bounded. Symlinks and traversal are refused."""
+        self._active(record)
+        target = contained_path(record, path)
+        if not target.is_file():
+            raise WorkspaceFailure("INVALID_ARGUMENT")
+        size = target.stat().st_size
+        with target.open("rb") as handle:
+            data = handle.read(_MAX_READ_BYTES + 1)
+        if b"\0" in data:
+            raise WorkspaceFailure("INVALID_ARGUMENT")  # binary content is not read
+        truncated = len(data) > _MAX_READ_BYTES
+        text = data[:_MAX_READ_BYTES].decode("utf-8", errors="ignore")
+        return FileContent(
+            repository_id=record.key.repository_id,
+            path=path,
+            content=text,
+            size_bytes=size,
+            truncated=truncated,
         )
 
     def diff(self, record: WorkspaceRecord, timeout_seconds: float) -> LocalDiff:

@@ -25,7 +25,6 @@ from .contracts import (
     ImpactItem,
     InvestigationOutput,
     NextAction,
-    RepositoryProfile,
     ShortText,
     TestCoverageNote,
     Text,
@@ -62,7 +61,6 @@ class ChangeImpactDraft(Draft):
 
 
 class CodeAnalysisDraft(Draft):
-    repositories: tuple[RepositoryProfile, ...] = Field(default=(), max_length=10)
     affected_modules: tuple[AffectedModule, ...] = Field(default=(), max_length=100)
     affected_files: tuple[AffectedFile, ...] = Field(default=(), max_length=200)
     dependencies: tuple[DependencyNote, ...] = Field(default=(), max_length=100)

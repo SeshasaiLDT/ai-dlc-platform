@@ -1,6 +1,7 @@
 """Governed local workspace contracts."""
 
 from .handler import LOCAL_WORKSPACE_TOOLS, LocalWorkspaceToolHandler
+from .harness import LocalWorkspaceToolProvider
 from .models import (
     LocalWorkspaceOperation,
     TrustedCommitHandoff,
@@ -15,6 +16,7 @@ __all__ = [
     "LOCAL_WORKSPACE_TOOLS",
     "LocalWorkspaceOperation",
     "LocalWorkspaceToolHandler",
+    "LocalWorkspaceToolProvider",
     "TrustedCommitHandoff",
     "TrustedWorkspaceContext",
     "WorkspaceAuditError",
