@@ -14,6 +14,7 @@ from ai_dlc.application.agent_harness.models import ContractModel
 from .contracts import (
     AffectedFile,
     AffectedModule,
+    ChangedFile,
     ChangeImpactOutput,
     CodeAnalysisOutput,
     CodeRisk,
@@ -23,6 +24,7 @@ from .contracts import (
     DimensionCoverage,
     Finding,
     ImpactItem,
+    ImplementationOutput,
     InvestigationOutput,
     NextAction,
     ShortText,
@@ -72,6 +74,14 @@ class CodeAnalysisDraft(Draft):
         return bool(self.affected_files or self.affected_modules)
 
 
+class ImplementationDraft(Draft):
+    # The model describes the files it changed; the runtime verifies them against the real diff.
+    changes: tuple[ChangedFile, ...] = Field(default=(), max_length=100)
+
+    def has_substance(self) -> bool:
+        return bool(self.changes)
+
+
 class VerificationDraft(Draft):
     criteria: tuple[CriterionResult, ...] = Field(default=(), max_length=50)
     findings: tuple[VerificationFinding, ...] = Field(default=(), max_length=100)
@@ -82,6 +92,7 @@ class VerificationDraft(Draft):
 
 DRAFT_FOR = {
     InvestigationOutput: InvestigationDraft,
+    ImplementationOutput: ImplementationDraft,
     ChangeImpactOutput: ChangeImpactDraft,
     CodeAnalysisOutput: CodeAnalysisDraft,
     VerificationOutput: VerificationDraft,

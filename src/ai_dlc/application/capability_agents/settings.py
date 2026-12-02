@@ -39,6 +39,8 @@ class CapabilityPolicy(ContractModel):
     # Tools the trusted deployment permits, intersected with the capability's own catalog and
     # with what authorization/tool policy discovery offers. None: the capability's full catalog.
     allowed_tools: frozenset[str] | None = None
+    # Implementation only: refuse to start unless the design artifact is approved.
+    require_approved_design: bool = False
 
 
 class InitiativeCapabilitySettings(ContractModel):

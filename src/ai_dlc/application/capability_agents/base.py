@@ -180,6 +180,9 @@ class CapabilityAgent:
     def review_round_start(self, parsed: CapabilityInput) -> int:
         return 0
 
+    def tools_for(self, parsed: CapabilityInput) -> tuple[str, ...]:
+        return self.tool_names
+
     def check_draft(
         self, draft: Draft, outcome: LoopOutcome, context: AgentContext
     ) -> tuple[str, ...]:
@@ -224,9 +227,9 @@ class CapabilityAgent:
         if prepared.failure is not None:
             return prepared.failure
         allowed = frozenset(
-            self.tool_names
+            self.tools_for(parsed)
             if policy.allowed_tools is None
-            else set(self.tool_names) & set(policy.allowed_tools)
+            else set(self.tools_for(parsed)) & set(policy.allowed_tools)
         )
         engine = BoundedEngine(
             model=bound.model,

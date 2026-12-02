@@ -150,3 +150,30 @@ tests, complexity and risks in a real isolated task workspace.
 - **Language and build metadata** come from the initiative profile (build profiles), not from the
   model or the request. A different language needs only different configuration.
 - **Isolation.** Workspaces are keyed by initiative, workspace and task; another task cannot read them.
+
+## Implementation agent (AIDLC-71)
+
+`ImplementationAgent` changes code **only in an isolated local task workspace**. It never pushes.
+
+- **Governed writes.** `workspace_apply_patch`, `workspace_build` and `workspace_test` run through the
+  same `GovernedWorkspaceService` as every other workspace tool: authorization, exact tool policy,
+  approval gates, Resource Binding resolution and audit. Writes use the idempotent write path and are
+  never replayed automatically. No remote write, push or pull-request tool is in the agent's catalog;
+  `workspace_commit` (local commit) is offered only when the request asks for it and policy allows.
+- **Runtime-owned facts.** After the loop the runtime reads the diff back with `workspace_diff`
+  (SHA-256, size, changed files, truncation) and reports each build/test result from the tool output.
+  Files the model describes but the diff does not show are dropped and reported as an uncertainty. A
+  completed result with nothing applied is downgraded to `insufficient_evidence`.
+- **Write status.** `applied_local`, `denied`, `approval_required` (the write was refused while the
+  initiative's `git_write.human_approval_required` is set) or `not_attempted`. The workspace service
+  reports an unsatisfied approval gate as a permission denial, so `approval_required` is inferred
+  from trusted initiative policy; the agent does not request or grant approvals itself.
+- **Approved design.** With `CapabilityPolicy.require_approved_design` the run refuses to start
+  (`design_approval_required`, `design_unavailable`, `design_not_approved`) unless the design artifact
+  exists, its body matches the recorded digest and an approval bound to that digest exists. The design
+  becomes seeded `artifact` evidence for the model.
+- **Revision rounds** are derived from artifact lineage (number of earlier `implementation_result`
+  ancestors), never from the request, and are bounded by the initiative's
+  `review.maximum_review_attempts`; beyond it the run ends `review_rounds_exhausted`.
+- **Artifact access** goes through `ArtifactReader` (`ArtifactServiceReader` wraps `ArtifactService`
+  for the trusted principal); the agent never sees a store or path.

@@ -132,6 +132,13 @@ TOOLS: Mapping[str, ToolBinding] = MappingProxyType(
                 write=True,
             ),
             _tool(
+                "workspace_commit",
+                "workspace",
+                "Commit selected paths in the task workspace (local only).",
+                ("repository_id",),
+                write=True,
+            ),
+            _tool(
                 "artifact_read",
                 "artifact",
                 "Read one immutable artifact and its recorded metadata.",
