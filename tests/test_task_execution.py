@@ -528,3 +528,188 @@ def test_pending_linked_approval_is_the_waiting_reason_before_admission(tmp_path
     assert w.tasks.status(ref, USER).task.waiting_reason == "not_started"
     # The approval never starts work by itself: admission still needs an explicit start.
     assert w.workspaces.get_task(ref, USER).execution_id is None and not w.f.calls
+
+
+# -- "waiting for retry" follows the effective retry rules (PR #48 review) --------------------
+
+
+def projected(view):
+    return view.task.state, view.task.waiting_reason
+
+
+ONE = [step("inspect")]
+
+
+def rejected_once(tmp_path, monkeypatch, **policy):
+    """A task whose only step was rejected once (a retryable failure)."""
+    from ai_dlc.application.workflow.recovery_models import RetryPolicy
+
+    w = World(tmp_path, monkeypatch, policy=RetryPolicy(**policy))
+    ref = w.task(visibility="initiative", steps=ONE)
+    w.f.modes.append("rejected")
+    first = run(w.tasks.resume(ref, USER))
+    assert first.execution["state"] == "failed"
+    assert first.execution["steps"][0]["attempts"][-1]["retry_eligible"] is True
+    return w, ref, first
+
+
+def test_retryable_failure_waits_until_and_after_its_backoff(tmp_path, monkeypatch):
+    w, ref, first = rejected_once(tmp_path, monkeypatch, backoff_seconds=2, execution_seconds=60)
+    assert projected(first) == ("waiting", "retry_backoff")
+    assert projected(w.stack().status(ref, USER)) == ("waiting", "retry_backoff")
+    w.f.clock.advance(3)  # backoff over, retry now permitted and not yet taken
+    assert projected(w.stack().status(ref, USER)) == ("waiting", "retry_backoff")
+    assert w.stack().status(ref, PEER).task.waiting_reason == "retry_backoff"
+    done = run(w.stack().resume(ref, USER))
+    assert projected(done) == ("completed", None)
+
+
+def test_expired_execution_is_failed_not_waiting_for_retry(tmp_path, monkeypatch):
+    w, ref, first = rejected_once(tmp_path, monkeypatch, execution_seconds=10)
+    assert projected(first) == ("waiting", "retry_backoff")
+    calls, revision = len(w.f.calls), first.execution["revision"]
+    w.f.clock.advance(11)  # beyond the execution deadline
+
+    # Time alone changes the answer: no resume, no new execution revision.
+    stale = w.stack().status(ref, USER)
+    assert projected(stale) == ("failed", None) and stale.execution["revision"] == revision
+    assert stale.execution["steps"][0]["attempts"][-1]["retry_eligible"] is True  # history
+    # A reader of the shared workspace gets the same answer, without execution detail.
+    reader = w.stack().status(ref, PEER)
+    assert projected(reader) == ("failed", None) and reader.execution is None
+
+    # The reviewed reproduction: resume through fresh service and repository instances.
+    resumed = run(w.stack().resume(ref, USER))
+    assert resumed.execution["state"] == "failed"
+    assert resumed.execution["steps"][0]["result"]["error"]["code"] == "deadline_exceeded"
+    assert projected(resumed) == ("failed", None) and len(w.f.calls) == calls
+    for _ in range(2):
+        assert projected(w.stack().status(ref, USER)) == ("failed", None)
+        assert projected(run(w.stack().resume(ref, USER))) == ("failed", None)
+    assert w.workspaces.get_task(ref, USER).state == "failed"
+
+
+def test_resume_after_the_deadline_reports_failed_without_a_prior_status(tmp_path, monkeypatch):
+    w, ref, _ = rejected_once(tmp_path, monkeypatch, execution_seconds=10)
+    w.f.clock.advance(11)
+    resumed = run(w.stack().resume(ref, USER))
+    assert resumed.execution["steps"][0]["result"]["error"]["code"] == "deadline_exceeded"
+    assert projected(resumed) == ("failed", None)
+    assert w.stack().status(ref, PEER).task.state == "failed"
+
+
+def test_backoff_that_outlasts_the_deadline_is_not_a_pending_retry(tmp_path, monkeypatch):
+    w, ref, first = rejected_once(tmp_path, monkeypatch, execution_seconds=10, backoff_seconds=30)
+    # Still before the deadline, but the retry could only be dispatched after it.
+    assert projected(first) == ("failed", None)
+    assert projected(w.stack().status(ref, USER)) == ("failed", None)
+
+
+def test_exhausted_attempts_do_not_leave_the_task_waiting(tmp_path, monkeypatch):
+    w, ref, first = rejected_once(tmp_path, monkeypatch, max_attempts=2, backoff_seconds=1)
+    assert projected(first) == ("waiting", "retry_backoff")
+    w.f.clock.advance(2)
+    w.f.modes.append("rejected")
+    second = run(w.stack().resume(ref, USER))
+    assert len(second.execution["steps"][0]["attempts"]) == 2
+    assert projected(second) == ("failed", None)
+    calls = len(w.f.calls)
+    w.f.clock.advance(1000)
+    assert projected(run(w.stack().resume(ref, USER))) == ("failed", None)
+    assert len(w.f.calls) == calls
+
+
+def test_tighter_current_policy_and_budget_are_respected(tmp_path, monkeypatch):
+    from ai_dlc.application.planning.models import PlanLimits
+    from ai_dlc.application.workflow.recovery_models import RetryPolicy
+
+    w, ref, first = rejected_once(tmp_path, monkeypatch, max_attempts=3, execution_seconds=3600)
+    assert projected(first) == ("waiting", "retry_backoff")
+    stored, calls = w.policy, len(w.f.calls)
+    w.f.clock.advance(5)  # the stored backoff has passed; a retry is permitted as stored
+
+    # Fewer attempts allowed now than when the execution was admitted.
+    w.policy = RetryPolicy(max_attempts=1)
+    assert projected(w.stack().status(ref, USER)) == ("failed", None)
+    # A shorter execution window now.
+    w.policy = RetryPolicy(execution_seconds=1)
+    assert projected(w.stack().status(ref, USER)) == ("failed", None)
+    # A looser current policy cannot extend what was stored at admission.
+    w.policy = RetryPolicy(max_attempts=10, execution_seconds=86400)
+    assert projected(w.stack().status(ref, USER)) == ("waiting", "retry_backoff")
+
+    # A delegation budget tightened below what has been used.
+    w.policy = stored
+    tight = w.stack()
+    tight.planning.limits = PlanLimits(max_delegations=1)
+    assert projected(tight.status(ref, USER)) == ("failed", None)
+    spent = run(tight.resume(ref, USER))
+    assert spent.execution["steps"][0]["result"]["error"]["code"] == "delegation_budget_exceeded"
+    assert projected(spent) == ("failed", None) and len(w.f.calls) == calls
+    # Under the stored limits again, and before the deadline, the retry is permitted.
+    assert projected(w.stack().status(ref, USER)) == ("waiting", "retry_backoff")
+    assert projected(run(w.stack().resume(ref, USER))) == ("completed", None)
+
+
+def test_uncertain_outcome_is_not_reported_failed_when_the_deadline_passes(tmp_path, monkeypatch):
+    from ai_dlc.application.workflow.recovery_models import RetryPolicy
+
+    w = World(tmp_path, monkeypatch, policy=RetryPolicy(execution_seconds=10))
+    ref = w.task(steps=ONE)
+    w.f.modes.append("pending")
+    unknown = run(w.tasks.resume(ref, USER))
+    assert unknown.execution["state"] == "uncertain"
+    assert projected(unknown) == ("waiting", "reconciliation_required")
+    w.f.clock.advance(11)  # beyond the local execution deadline
+    late = w.stack().status(ref, USER)
+    # Not failed, not cancelled: the remote outcome is still unknown.
+    assert projected(late) == ("waiting", "reconciliation_required")
+    assert late.execution["steps"][0]["state"] == "uncertain"
+    # A resume past the deadline asks the remote for the outcome. It neither redispatches
+    # nor declares failure, and the remote's real result is what gets recorded.
+    calls = len(w.f.calls)
+    reconciled = run(w.stack().resume(ref, USER))
+    assert w.f.controls == [("get", "remote-1")] and len(w.f.calls) == calls  # no new send
+    assert reconciled.execution["steps"][0]["state"] == "succeeded"
+    assert len(reconciled.execution["steps"][0]["attempts"]) == 1
+    assert projected(reconciled) == ("completed", None)
+
+
+def test_retry_decision_is_the_rule_dispatch_and_projection_share(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from ai_dlc.application.workflow.recovery_models import RetryPolicy
+    from ai_dlc.application.workflow.recovery_rules import retry_decision
+
+    w, ref, first = rejected_once(tmp_path, monkeypatch, backoff_seconds=2, execution_seconds=60)
+    record = w.tasks.recovery.repository.get(first.task.execution_id, initiative_id=AID)
+    item, policy, now = record.steps[0], w.policy, w.f.clock()
+
+    def decide(at=now, policy=policy, budget=32, record=record, item=item):
+        return retry_decision(record, item, now=at, policy=policy, max_delegations=budget)
+
+    assert decide() == "backoff"
+    assert decide(now + timedelta(seconds=3)) == "ready"
+    assert decide(now + timedelta(seconds=61)) == "deadline_exceeded"
+    assert decide(policy=RetryPolicy(max_attempts=1)) == "attempts_exhausted"
+    assert decide(budget=1) == "delegation_budget_exceeded"
+    assert decide(policy=RetryPolicy(execution_seconds=1, backoff_seconds=2)) == "deadline_exceeded"
+    spent = item.model_copy(
+        update={
+            "attempts": (
+                *item.attempts[:-1],
+                item.attempts[-1].model_copy(update={"retry_eligible": False, "retry_at": None}),
+            )
+        }
+    )
+    assert decide(item=spent) == "not_retryable"
+    # Projection without the clock and policy cannot guess: it refuses.
+    with pytest.raises(TypeError):
+        derive_task_state(record)
+    assert derive_task_state(record, now=now, policy=policy, max_delegations=32) == (
+        "waiting",
+        "retry_backoff",
+    )
+    assert derive_task_state(
+        record, now=now + timedelta(seconds=61), policy=policy, max_delegations=32
+    ) == ("failed", None)

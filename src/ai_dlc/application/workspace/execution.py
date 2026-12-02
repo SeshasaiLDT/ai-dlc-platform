@@ -19,6 +19,7 @@ from ai_dlc.application.workflow.recovery_models import (
     StartExecution,
     public_execution,
 )
+from ai_dlc.application.workflow.recovery_rules import RETRY_PERMITTED, retry_decision
 from ai_dlc.domain.approval import ApprovalStatus
 
 from .models import TASK_TRANSITIONS, TaskRecord, TaskReference, TaskState, WaitingReason
@@ -38,8 +39,19 @@ class TaskView(ContractModel):
     view: Literal["owner", "reader"] = "owner"
 
 
-def derive_task_state(record: ExecutionRecord | None) -> tuple[TaskState, WaitingReason | None]:
-    """Map the existing execution states onto running/waiting/failed/cancelled/completed."""
+def derive_task_state(
+    record: ExecutionRecord | None,
+    *,
+    now: datetime | None = None,
+    policy=None,
+    max_delegations: int | None = None,
+) -> tuple[TaskState, WaitingReason | None]:
+    """Map the existing execution states onto running/waiting/failed/cancelled/completed.
+
+    `now`, `policy` (the trusted RetryPolicy in force) and `max_delegations` are needed
+    only to decide whether a failed step may still be retried; that decision is
+    `recovery_rules.retry_decision`, the rule dispatch itself uses.
+    """
     if record is None:
         return "waiting", "not_started"
     if record.state == "succeeded":
@@ -56,11 +68,23 @@ def derive_task_state(record: ExecutionRecord | None) -> tuple[TaskState, Waitin
         # Remote work whose outcome is unknown is never redispatched; it waits for
         # reconciliation by a later resume.
         return "waiting", "reconciliation_required"
-    if any(
-        step.state == "failed" and step.attempts and step.attempts[-1].retry_eligible
-        for step in record.steps
-    ):
-        return "waiting", "retry_backoff"
+    if any(step.state == "uncertain" for step in record.steps):
+        # Never reported as failed because a local deadline passed: the remote outcome
+        # is still unknown.
+        return "waiting", "reconciliation_required"
+    for step in record.steps:
+        # A past attempt's `retry_eligible` flag is history. The task waits only while
+        # another attempt is actually permitted under the effective deadline, attempt
+        # limit, delegation budget and retry policy.
+        if step.state != "failed" or not step.attempts or not step.attempts[-1].retry_eligible:
+            continue
+        if now is None or policy is None or max_delegations is None:
+            raise TypeError("clock, retry policy and delegation budget are required")
+        decision = retry_decision(
+            record, step, now=now, policy=policy, max_delegations=max_delegations
+        )
+        if decision in RETRY_PERMITTED:
+            return "waiting", "retry_backoff"
     return "failed", None
 
 
@@ -113,10 +137,17 @@ class TaskExecutionService:
         """Copy the authoritative execution state onto the task. Monotonic and validated."""
         if record.execution_id != task.execution_id or record.initiative_id != task.initiative_id:
             raise WorkspaceError("conflict")
-        state, reason = derive_task_state(record)
+        state, reason = self.derive(record)
         for _ in range(4):
-            if record.revision <= task.execution_revision:
+            if record.revision < task.execution_revision:
                 return task  # a newer execution revision is already projected
+            if record.revision == task.execution_revision and (
+                task.state,
+                task.waiting_reason,
+            ) == (state, reason):
+                return task
+            # Same revision, different projection: time passed (a retry window or the
+            # execution deadline expired) or the policy in force was tightened.
             if state not in TASK_TRANSITIONS[task.state]:
                 raise WorkspaceError("invalid_transition")
             try:
@@ -134,6 +165,19 @@ class TaskExecutionService:
                     raise
                 task = self._reload(task)
         raise WorkspaceError("stale_revision")
+
+    def derive(self, record: ExecutionRecord) -> tuple[TaskState, WaitingReason | None]:
+        """Project with the injected clock and the same policy and limits dispatch uses."""
+        max_delegations = None
+        if record.state in {"failed", "partial"}:
+            plan = self.planning.repository.get(record.plan_id, initiative_id=record.initiative_id)
+            max_delegations = min(plan.limits.max_delegations, self.planning.limits.max_delegations)
+        return derive_task_state(
+            record,
+            now=self.clock().astimezone(UTC),
+            policy=self.recovery.policy,
+            max_delegations=max_delegations,
+        )
 
     def _view(self, task: TaskRecord, record: ExecutionRecord | None) -> TaskView:
         if record is None:
@@ -218,6 +262,16 @@ class TaskExecutionService:
         request = TaskRef.model_validate(request.model_dump())
         task = self.workspaces.get_task(request, principal)
         if (task.principal_id, task.provider) != (principal.subject_id, principal.provider):
+            if task.execution_id is not None and task.waiting_reason == "retry_backoff":
+                # "Waiting for retry" depends on the clock. Refresh the projection from the
+                # persisted execution so a reader is not shown a retry that can no longer
+                # happen. Execution detail stays owner-only.
+                task = self.project(
+                    task,
+                    self.recovery.repository.get(
+                        task.execution_id, initiative_id=task.initiative_id
+                    ),
+                )
             return TaskView(task=task, view="reader")
         if task.execution_id is None:
             return TaskView(task=self._approval_wait(task))

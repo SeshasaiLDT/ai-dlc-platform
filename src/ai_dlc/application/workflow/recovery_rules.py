@@ -45,6 +45,76 @@ IMMUTABLE_FIELDS = (
 TERMINAL_STATES = frozenset({"succeeded", "cancelled"})
 
 
+MAX_BACKOFF_SECONDS = 300
+# Why a failed step will not be dispatched again. "ready" and "backoff" are the only
+# decisions under which another attempt is still permitted.
+RetryDecision = str
+RETRY_PERMITTED = frozenset({"ready", "backoff"})
+
+
+def effective_deadline(record: ExecutionRecord, policy):
+    """The stored deadline, tightened by the policy in force now. Never loosened."""
+    return min(record.deadline, record.created_at + timedelta(seconds=policy.execution_seconds))
+
+
+def effective_max_attempts(record: ExecutionRecord, policy) -> int:
+    return min(record.policy.max_attempts, policy.max_attempts)
+
+
+def backoff_seconds(record: ExecutionRecord, policy, attempt_number: int) -> float:
+    return min(
+        MAX_BACKOFF_SECONDS,
+        max(record.policy.backoff_seconds, policy.backoff_seconds) * 2 ** (attempt_number - 1),
+    )
+
+
+def retry_decision(
+    record: ExecutionRecord,
+    item,
+    *,
+    now,
+    policy,
+    max_delegations: int,
+    capability: str | None = None,
+) -> RetryDecision:
+    """Whether a failed step may be dispatched again, and if not, why.
+
+    This is the single rule used both by `RecoveryService.resume` to decide a retry and by
+    the task projection to decide whether a task is still waiting for one. `policy` is the
+    trusted policy in force now; the stored policy and deadline also bind, so the tighter
+    of the two always wins. An attempt's `retry_eligible` flag records what was true when
+    it finished; it is necessary but not sufficient.
+    """
+    last = item.attempts[-1] if item.attempts else None
+    if last is None or not last.retry_eligible or last.retry_at is None:
+        return "not_retryable"
+    error = item.result.error if item.result is not None else None
+    if capability is None and item.result is not None:
+        capability = item.result.capability.value
+    if (
+        error is not None
+        and error.code == "remote_execution_failed"
+        and capability not in policy.retry_safe_capabilities
+    ):
+        return "not_retry_safe"
+    deadline = effective_deadline(record, policy)
+    if now >= deadline:
+        return "deadline_exceeded"
+    if len(item.attempts) >= effective_max_attempts(record, policy):
+        return "attempts_exhausted"
+    if sum(len(step.attempts) for step in record.steps) >= max_delegations:
+        return "delegation_budget_exceeded"
+    finished = last.finished_at or last.started_at
+    retry_at = max(
+        last.retry_at,
+        finished + timedelta(seconds=backoff_seconds(record, policy, last.number)),
+    )
+    if retry_at >= deadline:
+        # The backoff outlasts the execution: the retry can never be dispatched.
+        return "deadline_exceeded"
+    return "backoff" if now < retry_at else "ready"
+
+
 def claim_change(old: ExecutionRecord, token: str, now, seconds: float) -> ExecutionRecord:
     if old.state in TERMINAL_STATES:
         raise PlanError("execution_conflict")

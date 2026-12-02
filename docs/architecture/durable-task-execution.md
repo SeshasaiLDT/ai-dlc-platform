@@ -37,6 +37,43 @@ the task `revision` matches, and the stored `execution_revision` is not newer
 than the one being written. A slow worker therefore cannot move a task
 backwards. `completed` and `cancelled` are terminal for the projection.
 
+### When a failed execution is still "waiting for retry"
+
+A finished attempt records `retry_eligible` and `retry_at`. That is history:
+it says a retry was allowed when the attempt ended. A task is
+`waiting`/`retry_backoff` only while another attempt is **still permitted
+now**, decided by `recovery_rules.retry_decision` — the same function
+`RecoveryService.resume` uses before dispatching a retry, so the projection
+and dispatch cannot disagree. A retry is permitted only if all hold:
+
+- the last attempt was retry-eligible and, for `remote_execution_failed`, the
+  capability is retry-safe in the policy in force now;
+- the effective deadline has not passed, and the backoff ends before it. The
+  effective deadline is the stored deadline tightened by the current
+  `execution_seconds`;
+- attempts used are below the smaller of the stored and current `max_attempts`;
+- delegations used are below the smaller of the plan's and the current
+  `max_delegations`.
+
+The tighter of stored and current policy always wins; a looser current policy
+cannot extend an admitted execution. Otherwise the task is `failed`.
+
+Because the answer depends on the clock, `project()` also rewrites the task
+when the execution revision is unchanged but the derived state differs. A
+status read after the deadline therefore reports `failed` without a resume,
+through any service instance, and a reader of a shared workspace whose stored
+projection says `retry_backoff` gets it refreshed too (still without
+execution detail). The clock, retry policy and planning limits are the
+injected ones `RecoveryService` and `PlanningService` use.
+
+An `uncertain` step is never reported as failed or cancelled because a local
+deadline passed. It stays `waiting`/`reconciliation_required` until a resume
+obtains the remote outcome.
+
+Limit: the stored projection only changes when someone reads or resumes the
+task. A task nobody looks at keeps its last stored reason; there is no
+background sweeper.
+
 ### Validated transitions
 
 Execution and step transitions are validated by `recovery_rules.save_change`

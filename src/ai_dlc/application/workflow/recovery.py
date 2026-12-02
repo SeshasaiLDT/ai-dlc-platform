@@ -26,6 +26,12 @@ from ai_dlc.application.workflow.recovery_models import (
     StartExecution,
 )
 from ai_dlc.application.workflow.recovery_ports import ExecutionRepository
+from ai_dlc.application.workflow.recovery_rules import (
+    backoff_seconds,
+    effective_deadline,
+    effective_max_attempts,
+    retry_decision,
+)
 
 
 class RecoveryService:
@@ -193,9 +199,8 @@ class RecoveryService:
             initiative_id=record.initiative_id,
         )
         record = self._save(record.model_copy(update={"state": "active"}), token)
-        deadline = min(
-            record.deadline, record.created_at + timedelta(seconds=self.policy.execution_seconds)
-        )
+        deadline = effective_deadline(record, self.policy)
+        max_delegations = min(plan.limits.max_delegations, self.planning.limits.max_delegations)
         try:
             for index, step in enumerate(plan.steps):
                 current = self.repository.get(
@@ -238,24 +243,19 @@ class RecoveryService:
                     )
                     continue
                 if item.state == "failed":
-                    last = item.attempts[-1] if item.attempts else None
-                    if not last or not last.retry_eligible or self.clock() < last.retry_at:
-                        continue
-                    if (
-                        item.result
-                        and item.result.error
-                        and item.result.error.code == "remote_execution_failed"
-                        and step.capability.value not in self.policy.retry_safe_capabilities
-                    ):
-                        continue
-                    current_backoff = min(
-                        300,
-                        max(record.policy.backoff_seconds, self.policy.backoff_seconds)
-                        * 2 ** (last.number - 1),
+                    # The same rule the task projection uses to report "waiting for retry".
+                    decision = retry_decision(
+                        record,
+                        item,
+                        now=self.clock(),
+                        policy=self.policy,
+                        max_delegations=max_delegations,
+                        capability=step.capability.value,
                     )
-                    if self.clock() < last.finished_at + timedelta(seconds=current_backoff):
+                    # An exhausted delegation budget is recorded on the step below.
+                    if decision not in {"ready", "delegation_budget_exceeded"}:
                         continue
-                if len(item.attempts) >= min(record.policy.max_attempts, self.policy.max_attempts):
+                if len(item.attempts) >= effective_max_attempts(record, self.policy):
                     continue
                 previous = {s.step_id: s for s in record.steps}
                 blocked = tuple(
@@ -274,9 +274,7 @@ class RecoveryService:
                         token,
                     )
                     continue
-                if sum(len(s.attempts) for s in record.steps) >= min(
-                    plan.limits.max_delegations, self.planning.limits.max_delegations
-                ):
+                if sum(len(s.attempts) for s in record.steps) >= max_delegations:
                     record = self._set(
                         record,
                         index,
@@ -502,7 +500,7 @@ class RecoveryService:
         retry = (
             state == "failed"
             and safe
-            and len(item.attempts) < min(record.policy.max_attempts, self.policy.max_attempts)
+            and len(item.attempts) < effective_max_attempts(record, self.policy)
         )
         attempt = attempt.model_copy(
             update={
@@ -511,13 +509,7 @@ class RecoveryService:
                 "remote_task_id": remote,
                 "retry_eligible": retry,
                 "retry_at": self.clock()
-                + timedelta(
-                    seconds=min(
-                        300,
-                        max(record.policy.backoff_seconds, self.policy.backoff_seconds)
-                        * 2 ** (attempt.number - 1),
-                    )
-                )
+                + timedelta(seconds=backoff_seconds(record, self.policy, attempt.number))
                 if retry
                 else None,
             }

@@ -162,9 +162,15 @@ a timestamp index and without a hot "latest" item.
 Every collection read is a bounded `Query` with `Limit` (1–100, default 25) and
 an opaque cursor. The cursor is the encoded `LastEvaluatedKey` plus the
 partition it belongs to; it is validated before use. No operation scans the
-table, and no operation filters after the query: the visibility split
-(shared vs. owner index partitions, status in the key) exists so a page is
-never silently short because of a filter.
+table. Base-table collections are not filtered after the query.
+
+Workspace listings read a global secondary index, which is eventually
+consistent. Index rows are candidates: each is re-read from the base table
+with a consistent read and returned only if its current initiative,
+visibility/owner and status still match, so a stale index entry cannot reveal
+a workspace that has become private or archived. Such a page can be shorter
+than `Limit` while still returning a cursor; see
+[workspace persistence](workspace-persistence.md).
 
 ### Consistency
 
@@ -241,7 +247,7 @@ Task states map onto the existing execution states:
 | `waiting` (`approval_pending`) | no execution yet and a linked approval is pending |
 | `waiting` (`queued`) | `queued` |
 | `running` | `active` (a worker holds the lease) |
-| `waiting` (`retry_backoff`) | `failed` / `partial` with a retry-eligible step |
+| `waiting` (`retry_backoff`) | `failed` / `partial` with a step whose retry is still permitted now (deadline, attempts, delegation budget, policy; see [durable task execution](durable-task-execution.md)) |
 | `waiting` (`reconciliation_required`) | `uncertain` |
 | `waiting` (`cancellation_pending`) | cancellation requested, not yet terminal |
 | `failed` | `failed` / `partial` with no retry-eligible step |
