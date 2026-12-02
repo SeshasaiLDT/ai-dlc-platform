@@ -336,6 +336,9 @@ class BoundedEngine:
         self._emit("capability.tool_call", context)
         if name not in offered:
             outcome.events.append(ToolEvent(name, "tool_not_available"))
+            unavailable = source_key(name, arguments)
+            if unavailable is not None:  # a source the model wanted but may not use
+                self._set_source(outcome, unavailable, "denied", "tool_not_offered")
             notes.append(f"Tool {name!r} is not available to you; use only the listed tools.")
             return
         if admission is ToolAdmission.DUPLICATE:

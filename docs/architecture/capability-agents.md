@@ -89,3 +89,24 @@ Telemetry carries event names and counts only. Prompts, tool arguments and tool 
 `environment_class` is deployment configuration. Production defaults to no source excerpts in the
 result (`excerpts: none`) and the prompt tells the model the systems are live; non-production keeps
 bounded excerpts. Neither is a request field and neither is POS logic.
+
+## Investigation agent (AIDLC-68)
+
+`InvestigationAgent` investigates an incident or question and reports **findings**, the **evidence**
+behind each, **uncertainties** and **recommended next actions**.
+
+- **Environment is configuration.** `InitiativeCapabilitySettings.environment_class` is
+  `production` or `non_production`. Production withholds source excerpts from results (the SHA-256
+  still lets a reviewer confirm content) and tells the model the systems are live. A request
+  cannot set or change it.
+- **Tools.** Jira and ServiceNow reads, remote Git reads and `knowledge_search`, each through the
+  harness `ToolProvider` port: `GatewayToolProvider` for enterprise tools and
+  `KnowledgeToolProvider` (`application/knowledge/harness.py`) for knowledge. Discovery,
+  authorization, tool policy, approvals and Resource Bindings are enforced there, never in the agent.
+  The agent cannot see or request write tools.
+- **Honest sources.** A source that was denied by policy, not offered to the user, out of scope,
+  unconfigured, unavailable or empty is reported in `sources` and `uncertainties`. Nothing is
+  guessed. A request that references something outside the user's authorized scope is reported
+  `denied` without any tool call.
+- **No initiative-specific logic.** A test fails if workflow-specific vocabulary appears in the
+  package. A second initiative uses the same agent through its own profile and settings.

@@ -16,6 +16,7 @@ from ai_dlc.application.agent_harness import (
     ExecutionStatus,
     InMemoryIdempotencyStore,
     Invocation,
+    McpClient,
     ModelCapability,
     OperationCategory,
     ResilientExecutor,
@@ -29,8 +30,24 @@ from ai_dlc.application.capability_agents.settings import (
     IterationLimits,
     StaticCapabilitySettings,
 )
-from ai_dlc.domain.identity import Capability
-from support.enterprise import EnterpriseWorld
+from ai_dlc.application.gateway import (
+    AuthenticatedRuntimeSelection,
+    GatewayToolProvider,
+)
+from ai_dlc.application.knowledge import (
+    ChunkMetadata,
+    Hit,
+    KnowledgeService,
+)
+from ai_dlc.application.knowledge.harness import KnowledgeToolProvider
+from ai_dlc.application.resource_bindings import ResourceBindingKey, ResourceType
+from ai_dlc.application.resource_bindings.models import (
+    KnowledgeBinding,
+    KnowledgeIsolation,
+    MetadataFilter,
+)
+from ai_dlc.domain.identity import Capability, ToolPermission
+from support.enterprise import PERMISSIONS, EnterpriseWorld
 
 NOW = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
 
@@ -154,7 +171,9 @@ def make_services(
 ):
     retry = RetryPolicy(max_attempts=2, base_delay_seconds=0.001, max_delay_seconds=0.002)
     return AgentServices(
-        bind=lambda context: Bound(tools=tools, model=model, extras=extras),
+        bind=lambda context: Bound(
+            tools=tools(context) if callable(tools) else tools, model=model, extras=extras
+        ),
         assembler=ContextAssembler(
             ModelCapability(
                 model_id="test-model",
@@ -198,3 +217,94 @@ class Runtime:
 def invocation(**input_fields):
     input_fields.setdefault("objective", "find the cause")
     return Invocation(input=input_fields)
+
+
+# --- governed tools: the real gateway, tool policy, bindings and knowledge service ---------------
+
+GOVERNED_PERMISSIONS = PERMISSIONS | frozenset(
+    {ToolPermission.KNOWLEDGE_READ, ToolPermission.ARTIFACT_READ, ToolPermission.ARTIFACT_WRITE}
+)
+
+
+def chunk(initiative, source, text, score=0.9, **changes):
+    fields = {
+        "initiative_id": initiative,
+        "knowledge_source_id": source,
+        "source_class": "design_document",
+        "document_id": "adr-1",
+        "revision": "v1",
+        "content_sha256": "b" * 64,
+        "chunk_index": 0,
+        "ingestion_id": "ing-1",
+        "ingested_at": datetime(2026, 10, 1, tzinfo=UTC),
+        "embedding_profile": "embed-v1",
+        **changes,
+    }
+    return Hit(text=text, score=score, metadata=ChunkMetadata(**fields))
+
+
+class KnowledgeStore:
+    """A shared fake vector table that honours every filter the service requires."""
+
+    def __init__(self, rows=()):
+        self.rows, self.queries = list(rows), []
+
+    def search(self, query):
+        self.queries.append(query)
+        wanted = dict(query.required_filters) | dict(query.caller_filters)
+        return [
+            r
+            for r in self.rows
+            if all(r.metadata.model_dump().get(k) == v for k, v in wanted.items())
+        ]
+
+
+class GovernedRuntime(Runtime):
+    """Real gateway discovery, tool policy, Resource Bindings, governed services and knowledge."""
+
+    def __init__(self, index=0, *, permissions=GOVERNED_PERMISSIONS, **world_kwargs):
+        super().__init__(index, permissions=permissions, **world_kwargs)
+        self.store = KnowledgeStore()
+        for position, profile in enumerate(self.world.profiles):
+            for source in profile.knowledge.sources:
+                self.world.bindings.register(
+                    ResourceBindingKey(
+                        "dev", profile.initiative.id, ResourceType.KNOWLEDGE, source.id
+                    ),
+                    KnowledgeBinding(
+                        "shared-vector",
+                        "chunks",
+                        KnowledgeIsolation.FILTERED_SHARED_LOCATION,
+                        mandatory_filters=(MetadataFilter("initiative_id", profile.initiative.id),),
+                    ),
+                    correlation_id=f"knowledge-{position}",
+                )
+        self.knowledge = KnowledgeService(
+            self.world.resolver, self.world.bindings, self.store, environment="dev"
+        )
+
+    def context(self, **kwargs):
+        # The enterprise world's trusted trace/task identifiers must match the agent context.
+        kwargs.setdefault("correlation_id", "contract-trace")
+        kwargs.setdefault("task_id", "task-one")
+        return super().context(**kwargs)
+
+    def trusted(self, context):
+        return self.world.resolver.resolve(
+            AuthenticatedRuntimeSelection(
+                context.principal,
+                context.initiative_id,
+                "dev",
+                context.correlation_id,
+                workspace_id="workspace-one",
+                task_id=context.task_id,
+            )
+        )
+
+    def tools(self, context):
+        return McpClient(
+            (
+                GatewayToolProvider(self.world.runtime, self.trusted(context)),
+                KnowledgeToolProvider(self.knowledge),
+            )
+        )
