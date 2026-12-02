@@ -106,6 +106,9 @@ TOOL_READ = OperationSpec(OperationCategory.TOOL_READ)
 TOOL_WRITE = OperationSpec(OperationCategory.TOOL_WRITE, ReplaySafety.NON_IDEMPOTENT_WRITE)
 
 
+CONTENT_WRITES = frozenset({"workspace_apply_patch", "workspace_commit"})
+
+
 class FinalCheck:
     """Result of validating a model's final payload; ``problems`` are echoed back to the model."""
 
@@ -385,6 +388,9 @@ class BoundedEngine:
             raise _Stop(governor.interrupted())
         key = source_key(name, arguments)
         if result.status is ExecutionStatus.SUCCEEDED and result.output is not None:
+            if name in CONTENT_WRITES:
+                governor.content_changed()
+                results.clear()
             self._observe(
                 (name, arguments, result.output, key, digest),
                 (results, outcome, observations),

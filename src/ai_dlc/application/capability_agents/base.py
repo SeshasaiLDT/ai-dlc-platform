@@ -41,6 +41,7 @@ from .contracts import (
 )
 from .drafts import DRAFT_FOR, Draft
 from .engine import BoundedEngine, EngineSpec, FinalCheck, LoopOutcome
+from .governed_io import GovernedIO
 from .limits import LimitOverrideError, LoopGovernor, resolve_limits
 from .settings import CapabilitySettingsProvider, InitiativeCapabilitySettings
 from .tools import TOOLS
@@ -79,6 +80,8 @@ class AgentServices:
     agent_version: str = "1.0.0"
     # The initiative's review-round ceiling lookup (trusted). None: the agent setting applies.
     review_ceiling: Callable[[AgentContext], int | None] = lambda _: None
+    # Finite wait for each mandatory runtime operation outside the model loop.
+    io_timeout_seconds: float = 30.0
 
 
 @dataclass
@@ -118,6 +121,8 @@ class CapabilityAgent:
     capability: ClassVar[Capability]
     system_prompt: ClassVar[str]
     tool_names: ClassVar[tuple[str, ...]]
+    # Runtime-only operations (not offered to the model) the capability performs itself.
+    runtime_io: ClassVar[tuple[str, ...]] = ()
 
     def __init__(self, services: AgentServices) -> None:
         self.services = services
@@ -163,8 +168,17 @@ class CapabilityAgent:
         """Capability-specific fields a partial result must still state."""
         return {}
 
+    def reserved_io(self, parsed: CapabilityInput) -> int:
+        """Tool-budget share withheld from the model loop for mandatory runtime operations."""
+        return 0
+
     async def prepare(
-        self, parsed: CapabilityInput, context: AgentContext, bound: Bound, governor: LoopGovernor
+        self,
+        parsed: CapabilityInput,
+        context: AgentContext,
+        bound: Bound,
+        governor: LoopGovernor,
+        io: GovernedIO,
     ) -> Prepared:
         return Prepared()
 
@@ -175,6 +189,7 @@ class CapabilityAgent:
         bound: Bound,
         outcome: LoopOutcome,
         output: CapabilityOutput,
+        io: GovernedIO,
     ) -> CapabilityOutput | ExecutionResult:
         """Last chance to add runtime-observed facts (diff, checks) before the result is built."""
         return output
@@ -222,21 +237,46 @@ class CapabilityAgent:
             )
         except LimitOverrideError as error:
             return self._fail(context, "limit_override_rejected", details={"field": str(error)})
+        reserved = self.reserved_io(parsed)
+        if limits.max_tool_calls < reserved:
+            # Required evidence collection cannot fit: refuse before anything is written.
+            return self._fail(
+                context,
+                "tool_budget_insufficient",
+                details={"required": reserved, "max_tool_calls": limits.max_tool_calls},
+            )
         governor = LoopGovernor(
-            limits, context, clock=self.services.clock, review_round=self.review_round_start(parsed)
+            limits,
+            context,
+            clock=self.services.clock,
+            review_round=self.review_round_start(parsed),
+            reserve_tools=reserved,
         )
         try:
             bound = self.services.bind(context)
         except Exception:
             return self._fail(context, "authorization_failed")
-        prepared = await self.prepare(parsed, context, bound, governor)
-        if prepared.failure is not None:
-            return prepared.failure
         allowed = frozenset(
             self.tools_for(parsed)
             if policy.allowed_tools is None
             else set(self.tools_for(parsed)) & set(policy.allowed_tools)
         )
+        io_allowed = frozenset(
+            self.runtime_io
+            if policy.allowed_tools is None
+            else set(self.runtime_io) & set(policy.allowed_tools)
+        )
+        io = GovernedIO(
+            tools=bound.tools,
+            executor=self.services.executor,
+            governor=governor,
+            context=context,
+            allowed=io_allowed,
+            timeout_seconds=self.services.io_timeout_seconds,
+        )
+        prepared = await self.prepare(parsed, context, bound, governor, io)
+        if prepared.failure is not None:
+            return prepared.failure
         engine = BoundedEngine(
             model=prepared.model or bound.model,
             tools=bound.tools,
@@ -263,7 +303,7 @@ class CapabilityAgent:
         outcome = await engine.run(
             spec, context=context, settings=settings, governor=governor, allowed=allowed
         )
-        result = await self._result(parsed, context, bound, settings, governor, outcome)
+        result = await self._result(parsed, context, bound, settings, governor, outcome, io)
         self._report(result, governor, context)
         return result
 
@@ -371,11 +411,13 @@ class CapabilityAgent:
             environment_class=settings.environment_class,
         )
 
-    async def _result(self, parsed, context, bound, settings, governor, outcome) -> ExecutionResult:
+    async def _result(
+        self, parsed, context, bound, settings, governor, outcome, io
+    ) -> ExecutionResult:
         details = self._details(outcome, governor)
         if outcome.final is not None:
             output = self._assemble(outcome.final, outcome, context, settings, governor)
-            return await self._success(parsed, context, bound, outcome, output)
+            return await self._success(parsed, context, bound, outcome, output, io)
         if outcome.error is not None:
             return failure(
                 context,
@@ -395,15 +437,17 @@ class CapabilityAgent:
             output = self._assemble(
                 None, outcome, context, settings, governor, partial_reason=reason
             )
-            return await self._success(parsed, context, bound, outcome, output)
+            return await self._success(parsed, context, bound, outcome, output, io)
         return failure(
             context, "iteration_limit_exhausted", details={**details, "limit": str(kind)}
         )
 
-    async def _success(self, parsed, context, bound, outcome, output) -> ExecutionResult:
-        concluded = await self.conclude(parsed, context, bound, outcome, output)
+    async def _success(self, parsed, context, bound, outcome, output, io) -> ExecutionResult:
+        concluded = await self.conclude(parsed, context, bound, outcome, output, io)
         if isinstance(concluded, ExecutionResult):
             return concluded
+        # Operations performed during conclusion count too: report the governor's final totals.
+        concluded = concluded.model_copy(update={"iterations": io.governor.summary()})
         return ExecutionResult(
             status=ExecutionStatus.SUCCEEDED,
             request_id=context.request_id,
@@ -462,6 +506,15 @@ class CapabilityAgent:
             if name not in scopes.repository_ids:
                 deny("repository", name)
         return tuple(found)
+
+    def stopped_result(self, context, io, outcome) -> ExecutionResult:
+        """The result for a run interrupted (cancelled, deadline) during preparation/conclusion."""
+        details = self._details(outcome, io.governor)
+        if io.stopped == "cancelled":
+            return failure(context, "cancelled", status=ExecutionStatus.CANCELLED, details=details)
+        return failure(
+            context, "deadline_exceeded", status=ExecutionStatus.TIMED_OUT, details=details
+        )
 
     def _fail(self, context, code, *, details=None) -> ExecutionResult:
         self._emit(f"capability.{self.capability.value}.failed", context)

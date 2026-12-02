@@ -423,11 +423,37 @@ class DiffEvidence(ContractModel):
 
 
 class ValidationRun(ContractModel):
+    """One build or test the platform ran, and exactly which content it evaluated.
+
+    ``content_identity`` is the workspace state after the command (HEAD, staged and unstaged
+    changes, untracked files). A run only validates the final result when ``applies_to_final`` is
+    true: same repository and profile, command left the content unchanged, and that content is
+    still the final content. Earlier runs stay as history with ``applies_to_final`` false.
+    ``record_id`` names the trusted check record; without one the run is ``verified: false`` and no
+    reviewer may rely on it.
+    """
+
     kind: Literal["build", "test"]
     build_profile_id: LogicalId
+    repository_id: LogicalId | None = None
     status: Literal["passed", "failed", "not_run"]
     exit_code: int | None = None
     summary: str = Field(default="", max_length=500)
+    content_identity: Sha256 | None = None
+    mutated_content: bool = False
+    applies_to_final: bool = False
+    record_id: str | None = Field(default=None, max_length=128)
+    verified: bool = False
+
+    @model_validator(mode="after")
+    def status_matches_exit(self) -> ValidationRun:
+        if self.status == "passed" and self.exit_code not in (None, 0):
+            raise ValueError("a passed run cannot have a nonzero exit code")
+        if self.status == "failed" and self.exit_code == 0:
+            raise ValueError("a failed run cannot have a zero exit code")
+        if self.applies_to_final and not (self.verified and self.content_identity):
+            raise ValueError("only a verified run with a content identity can apply to the result")
+        return self
 
 
 class ImplementationInput(CapabilityInput):
@@ -444,7 +470,9 @@ class ImplementationInput(CapabilityInput):
 class ImplementationOutput(CapabilityOutput):
     capability: Literal[Capability.IMPLEMENTATION] = Capability.IMPLEMENTATION  # type: ignore[assignment]
     repository_id: LogicalId
-    workspace_state: Literal["changed", "unchanged", "not_prepared"]
+    workspace_state: Literal["changed", "unchanged", "not_prepared", "unverified"]
+    # Identity of the final reviewable content, read back from the workspace by the runtime.
+    content_identity: Sha256 | None = None
     changes: tuple[ChangedFile, ...] = Field(default=(), max_length=100)
     diff: DiffEvidence | None = None
     validation: tuple[ValidationRun, ...] = Field(default=(), max_length=10)

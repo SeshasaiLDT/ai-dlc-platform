@@ -416,13 +416,16 @@ class GovernedWorkspaceService:
             )
             if command is None:
                 raise WorkspaceFailure("RUNTIME_CONFIGURATION")
-            return self._executor.run_configured(
+            ran = self._executor.run_configured(
                 record,
                 operation.value,
                 configured_argv(command),
                 build.working_directory,
                 context.timeout_seconds,
             )
+            if isinstance(ran, ProcessResult):
+                ran = ran.model_copy(update={"build_profile_id": build.id})
+            return ran
         if operation is LocalWorkspaceOperation.COMMIT and isinstance(
             request, CommitWorkspaceRequest
         ):

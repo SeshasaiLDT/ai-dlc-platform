@@ -286,7 +286,7 @@ def test_review_round_ceiling_comes_from_trusted_policy_not_the_request(rt):
         def review_round_start(self, parsed):
             return 2
 
-        async def prepare(self, parsed, context, bound, governor):
+        async def prepare(self, parsed, context, bound, governor, io):
             from ai_dlc.application.capability_agents.base import Prepared
 
             if not governor.review_round_allowed():

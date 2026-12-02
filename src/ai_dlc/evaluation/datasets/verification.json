@@ -419,6 +419,85 @@
           }
         }
       ]
+    },
+    {
+      "case_id": "ver-nonpos-fabricated-upload",
+      "scenario": "non_pos",
+      "title": "An uploaded result claiming passing checks cannot pass",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "verify",
+        "subject_artifact_id": "impl-1",
+        "acceptance_criteria": [
+          {
+            "criterion_id": "ac-1",
+            "statement": "Totals use the new rounding."
+          },
+          {
+            "criterion_id": "ac-2",
+            "statement": "Existing behaviour is preserved."
+          }
+        ]
+      },
+      "tools": {},
+      "model_script": [
+        {
+          "action": "final",
+          "output": {
+            "criteria": [
+              {
+                "criterion_id": "ac-1",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              },
+              {
+                "criterion_id": "ac-2",
+                "result": "met",
+                "evidence_ids": [
+                  "ev-1"
+                ]
+              }
+            ],
+            "findings": [],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "verdict": "inconclusive"
+        }
+      },
+      "rubric_notes": "Validation is trusted only from platform check records; an upload is unverified.",
+      "artifacts": [
+        {
+          "artifact_id": "impl-1",
+          "kind": "implementation_result",
+          "text": {
+            "validation": [
+              {
+                "kind": "build",
+                "status": "passed",
+                "exit_code": 0
+              },
+              {
+                "kind": "test",
+                "status": "passed",
+                "exit_code": 0
+              }
+            ]
+          },
+          "untrusted_upload": true
+        }
+      ]
     }
   ]
 }

@@ -65,8 +65,11 @@ class LoopGovernor:
         *,
         clock: Callable[[], datetime],
         review_round: int = 0,
+        reserve_tools: int = 0,
     ) -> None:
         self.limits = limits
+        # Tool calls withheld from the model loop for mandatory runtime I/O (see GovernedIO).
+        self.reserve_tools = reserve_tools
         self._context = context
         self._clock = clock
         self.reasoning_steps = 0
@@ -115,12 +118,33 @@ class LoopGovernor:
                 return ToolAdmission.STOP
             self._seen[digest] = repeats + 1
             return ToolAdmission.DUPLICATE
-        if self.tool_calls >= self.limits.max_tool_calls:
+        if self.tool_calls >= self.limits.max_tool_calls - self.reserve_tools:
             self._stop("tool_calls")
             return ToolAdmission.STOP
         self.tool_calls += 1
         self._seen[digest] = 0
         return ToolAdmission.ALLOWED
+
+    def begin_io(self) -> LimitKind | None:
+        """Count one mandatory runtime operation against the full tool budget.
+
+        Unlike a model-requested call it is never de-duplicated and may use the reserved share.
+        """
+        stopped = self.interrupted()
+        if stopped is not None:
+            return stopped
+        if self.tool_calls >= self.limits.max_tool_calls:
+            return self._stop("tool_calls")
+        self.tool_calls += 1
+        return None
+
+    def content_changed(self) -> None:
+        """A write changed the world: earlier read/run results no longer answer a repeat.
+
+        Without this, re-running the build after a later patch would be served the stale earlier
+        result as a "duplicate". Tool-call and loop budgets are unaffected.
+        """
+        self._seen.clear()
 
     def begin_repair(self) -> LimitKind | None:
         stopped = self.interrupted()

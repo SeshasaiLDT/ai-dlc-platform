@@ -72,7 +72,7 @@ class CodeAnalysisAgent(CapabilityAgent):
     tool_names = ("knowledge_search", *_READ_GIT, *_READ_WORKSPACE)
 
     async def prepare(
-        self, parsed, context: AgentContext, bound: Bound, governor: LoopGovernor
+        self, parsed, context: AgentContext, bound: Bound, governor: LoopGovernor, io
     ) -> Prepared:
         metadata = build_metadata(bound, context)
         notes = ""
@@ -96,7 +96,7 @@ class CodeAnalysisAgent(CapabilityAgent):
                 problems.append(f"repository {repository} is not authorized")
         return tuple(problems[:5])
 
-    async def conclude(self, parsed, context, bound, outcome, output):
+    async def conclude(self, parsed, context, bound, outcome, output, io):
         assert isinstance(output, CodeAnalysisOutput)
         # Repository language and build metadata are trusted configuration, not model claims.
         touched = {s_id for (kind, s_id) in outcome.sources if kind in ("repository", "workspace")}

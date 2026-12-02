@@ -33,7 +33,17 @@ from ai_dlc.application.authorization import RoleGrant, RolePolicy, resolve_auth
 from ai_dlc.application.capability_agents.artifacts import ArtifactSnapshot
 from ai_dlc.application.capability_agents.base import AgentServices, Bound, CapabilityAgent
 from ai_dlc.application.capability_agents.change_impact import ChangeImpactAgent
+from ai_dlc.application.capability_agents.checks import (
+    CheckRecord,
+    InMemoryCheckRecordStore,
+    record_id_for,
+)
 from ai_dlc.application.capability_agents.code_analysis import CodeAnalysisAgent
+from ai_dlc.application.capability_agents.contracts import (
+    CONTRACT_VERSION,
+    ImplementationOutput,
+    IterationSummary,
+)
 from ai_dlc.application.capability_agents.implementation import ImplementationAgent
 from ai_dlc.application.capability_agents.investigation import InvestigationAgent
 from ai_dlc.application.capability_agents.settings import (
@@ -136,11 +146,14 @@ def _services(case: dict[str, Any], profile: InitiativeProfile, agent_version: s
         generator = provenance("eval-generator", "family-a", "provider-a")
         reviewer = provenance("eval-reviewer", "family-b", "provider-b")
         model = ReviewerModel(case["model_script"], reviewer)
+        checks = InMemoryCheckRecordStore()
         extras = VerificationExtras(
-            FixedArtifacts(_snapshots(case)),
+            FixedArtifacts(_snapshots(case, checks, profile.initiative.id)),
             FixedGenerators(None if case.get("unknown_generator") else generator),
             model,  # type: ignore[arg-type]
             ReviewRequirements(True, False, True, False, False),
+            None,
+            checks,
         )
     bound = Bound(tools=tools, model=model, profile=profile, initiative_revision=1, extras=extras)
     return AgentServices(
@@ -163,10 +176,104 @@ def _services(case: dict[str, Any], profile: InitiativeProfile, agent_version: s
     )
 
 
-def _snapshots(case: dict[str, Any]) -> dict[str, ArtifactSnapshot]:
+def _trusted_implementation(
+    item: dict[str, Any], store: InMemoryCheckRecordStore, initiative_id: str
+) -> tuple[str, dict[str, Any]]:
+    """Turn the dataset's ``validation`` shorthand into what the platform would have stored.
+
+    Each run becomes a real ``CheckRecord`` in the (in-memory) check store and the artifact body
+    becomes a full ``ImplementationOutput``, published as a verified producer's step output. A case
+    sets ``"untrusted_upload": true`` to keep the claim as a plain upload instead.
+    """
+    identity = "e" * 64
+    execution = "eval-exec"
+    runs = []
+    for run in item["text"].get("validation", []):
+        fields = dict(
+            initiative_id=initiative_id,
+            execution_id=execution,
+            task_id="evaluation-task",
+            repository_id="repo-eval",
+            build_profile_id="profile-eval",
+            kind=run["kind"],
+            exit_code=run.get("exit_code", 0),
+            content_before=identity,
+            content_after=identity,
+        )
+        record = CheckRecord(
+            record_id=record_id_for(**fields),
+            success=fields["exit_code"] == 0,
+            recorded_at=datetime(2026, 1, 1, tzinfo=UTC),
+            **fields,
+        )
+        store.records[(initiative_id, record.record_id)] = record
+        runs.append(
+            {
+                "kind": run["kind"],
+                "build_profile_id": "profile-eval",
+                "repository_id": "repo-eval",
+                "status": run["status"],
+                "exit_code": run.get("exit_code"),
+                "content_identity": identity,
+                "applies_to_final": run["status"] == "passed",
+                "record_id": record.record_id,
+                "verified": True,
+            }
+        )
+    sha = "a" * 64
+    body = {
+        "contract_version": CONTRACT_VERSION,
+        "capability": "implementation",
+        "outcome": "completed",
+        "summary": "evaluation fixture",
+        "evidence": [],
+        "sources": [],
+        "uncertainties": [],
+        "artifacts": [],
+        "iterations": IterationSummary(
+            reasoning_steps=1, tool_calls=1, max_reasoning_steps=8, max_tool_calls=10,
+            max_repair_attempts=2, max_review_rounds=3,
+        ).model_dump(),
+        "lineage": {
+            "initiative_id": initiative_id, "request_id": "eval", "correlation_id": "eval",
+            "trace_id": "eval", "session_id": execution, "task_id": "evaluation-task",
+            "agent_id": "implementation-agent", "agent_version": "1.0.0",
+            "environment_class": "non_production",
+        },
+        "repository_id": "repo-eval",
+        "workspace_state": "changed",
+        "content_identity": identity,
+        "changes": [{"path": "src/app.py", "summary": "fix"}],
+        "diff": {"sha256": sha, "size_bytes": 3, "changed_files": ["src/app.py"],
+                 "truncated": False, "patch": "abc"},
+        "validation": runs,
+        "write_status": "applied_local",
+        "approval_id": None, "commit_sha": None, "design_artifact_id": None,
+        "prior_attempt_artifact_id": None, "remote_push": "not_performed",
+    }  # fmt: skip
+    ImplementationOutput.model_validate(body)  # a fixture the contract would reject is a bug
+    return json.dumps(body), {
+        "producer_status": "verified",
+        "producer_capability": "implementation",
+        "lineage_execution_id": execution,
+    }
+
+
+def _snapshots(
+    case: dict[str, Any], store: InMemoryCheckRecordStore | None = None, initiative_id: str = ""
+) -> dict[str, ArtifactSnapshot]:
     found = {}
     for item in case.get("artifacts", []):
-        text = item["text"] if isinstance(item["text"], str) else json.dumps(item["text"])
+        provenance_fields: dict[str, Any] = {}
+        if (
+            store is not None
+            and item["kind"] == "implementation_result"
+            and isinstance(item["text"], dict)
+            and not item.get("untrusted_upload")
+        ):
+            text, provenance_fields = _trusted_implementation(item, store, initiative_id)
+        else:
+            text = item["text"] if isinstance(item["text"], str) else json.dumps(item["text"])
         found[item["artifact_id"]] = ArtifactSnapshot(
             artifact_id=item["artifact_id"],
             kind=item["kind"],
@@ -178,6 +285,7 @@ def _snapshots(case: dict[str, Any]) -> dict[str, ArtifactSnapshot]:
             predecessor_ids=(),
             revision=1,
             store_id="evaluation-store",
+            **provenance_fields,
         )
     return found
 

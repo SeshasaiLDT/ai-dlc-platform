@@ -30,10 +30,12 @@ from ai_dlc.domain.identity import Capability
 
 from .artifacts import ArtifactReader, ArtifactSnapshot
 from .base import Bound, CapabilityAgent, Prepared, failure
+from .checks import CheckRecord, CheckRecordStore
 from .contracts import (
     CheckRun,
     CriterionResult,
     Evidence,
+    ImplementationOutput,
     ReviewerAttribution,
     SubjectRef,
     Uncertainty,
@@ -42,6 +44,7 @@ from .contracts import (
 )
 from .drafts import Draft, VerificationDraft
 from .engine import LoopOutcome
+from .governed_io import GovernedIO, IOStop
 from .limits import LoopGovernor
 from .tools import READ_ONLY_ENTERPRISE
 
@@ -75,6 +78,8 @@ class VerificationExtras:
     provider: GovernedModelProvider
     requirements: ReviewRequirements
     recorder: ReviewRecorder | None = None
+    # Trusted validation records. Without it no implementation can verify as passing.
+    checks: CheckRecordStore | None = None
 
 
 class VerificationAgent(CapabilityAgent):
@@ -89,6 +94,12 @@ class VerificationAgent(CapabilityAgent):
         "no ability to change anything."
     )
     tool_names = (*READ_ONLY_ENTERPRISE, "knowledge_search", "artifact_read")
+    # Mandatory runtime reads: subject + generator (prepare); subject, generator, check records,
+    # and the review recorder (conclude).
+    _RESERVED = 6
+
+    def reserved_io(self, parsed: VerificationInput) -> int:
+        return self._RESERVED
 
     # -- trusted setup ---------------------------------------------------------------------
 
@@ -102,14 +113,24 @@ class VerificationAgent(CapabilityAgent):
         context: AgentContext,
         bound: Bound,
         governor: LoopGovernor,
+        io: GovernedIO,
     ) -> Prepared:
         extras: VerificationExtras | None = bound.extras
         if extras is None:
             return Prepared(failure=failure(context, "independence_unverifiable"))
-        subject = await extras.artifacts.read(parsed.subject_artifact_id, context)
-        if subject is None or not subject.content_verified:
-            return Prepared(failure=failure(context, "subject_unavailable"))
-        generator = await extras.generators.generator_for(subject, context)
+        try:
+            subject = await io.read(
+                "artifact_read", lambda: extras.artifacts.read(parsed.subject_artifact_id, context)
+            )
+            if subject is None or not subject.content_verified:
+                return Prepared(failure=failure(context, "subject_unavailable"))
+            generator = await io.read(
+                "generator_lookup", lambda: extras.generators.generator_for(subject, context)
+            )
+        except IOStop as stop:
+            if io.interrupted:
+                return Prepared(failure=self.stopped_result(context, io, LoopOutcome()))
+            return Prepared(failure=failure(context, f"preparation_{stop.code}"))
         req = extras.requirements
         needs_generator = (
             req.require_different_deployment
@@ -172,9 +193,17 @@ class VerificationAgent(CapabilityAgent):
         bound: Bound,
         outcome: LoopOutcome,
         output: VerificationOutput,
+        io: GovernedIO,
     ):
         extras: VerificationExtras = bound.extras
-        subject_now = await extras.artifacts.read(parsed.subject_artifact_id, context)
+        try:
+            subject_now = await io.read(
+                "artifact_read", lambda: extras.artifacts.read(parsed.subject_artifact_id, context)
+            )
+        except IOStop:
+            if io.interrupted:
+                return self.stopped_result(context, io, outcome)
+            subject_now = None
         seeded = next((e for e in outcome.ledger if e.evidence_id == "ev-1"), None)
         unchanged = bool(
             subject_now is not None
@@ -207,11 +236,22 @@ class VerificationAgent(CapabilityAgent):
             )
             for item in parsed.acceptance_criteria
         )
-        checks = self._checks(subject_now)
-
-        generator = (
-            await extras.generators.generator_for(subject_now, context) if subject_now else None
+        checks, check_notes = await self._checks(subject_now, context, extras, io)
+        uncertainties.extend(
+            Uncertainty(statement=note, reason="insufficient") for note in check_notes
         )
+
+        generator = None
+        if subject_now is not None:
+            try:
+                generator = await io.read(
+                    "generator_lookup",
+                    lambda: extras.generators.generator_for(subject_now, context),
+                )
+            except IOStop:
+                generator = None
+        if io.interrupted:
+            return self.stopped_result(context, io, outcome)
         reviewer_provenance = extras.provider.reviewer_provenance(context.request_id)
         violations: tuple[str, ...] = ()
         independent = False
@@ -253,9 +293,17 @@ class VerificationAgent(CapabilityAgent):
         )
         final = VerificationOutput.model_validate(payload)
         if extras.recorder is not None and subject_now is not None:
-            record_id = await extras.recorder.record(
-                final, subject_now, reviewer_provenance, generator, context, bound
-            )
+            try:
+                record_id = await io.read(
+                    "review_record",
+                    lambda: extras.recorder.record(
+                        final, subject_now, reviewer_provenance, generator, context, bound
+                    ),
+                )
+            except IOStop:
+                if io.interrupted:
+                    return self.stopped_result(context, io, outcome)
+                record_id = None
             if record_id:
                 final = final.model_copy(update={"review_record_id": record_id})
         return final
@@ -263,28 +311,104 @@ class VerificationAgent(CapabilityAgent):
     # -- helpers ---------------------------------------------------------------------------
 
     @staticmethod
-    def _checks(subject: ArtifactSnapshot | None) -> tuple[CheckRun, ...]:
-        """Checks come from the validation recorded in the subject itself, never from the model."""
+    async def _checks(
+        subject: ArtifactSnapshot | None,
+        context: AgentContext,
+        extras: VerificationExtras,
+        io: GovernedIO,
+    ) -> tuple[tuple[CheckRun, ...], tuple[str, ...]]:
+        """Checks come only from trusted records tied to this exact subject, never from its body.
+
+        The subject body is evidence of what an implementation *reported*. A digest-valid artifact
+        or a verified producer shows who produced it, not that anything was run. A reported run is
+        trusted only when (1) the platform published the artifact as the output of an implementation
+        step (verified producer and execution lineage), (2) a record the platform wrote for that
+        same execution, repository, profile and kind exists in the check store, (3) the record's
+        outcome agrees with the reported status, and (4) the record evaluated the very content the
+        artifact reports as final. Everything else is returned as ``not_run`` (unverified).
+        """
         if subject is None or subject.kind != "implementation_result":
-            return ()
+            return (), ()
         try:
-            recorded = json.loads(subject.text).get("validation", [])
-        except (ValueError, AttributeError):
-            return ()
-        runs = []
-        for item in recorded[:10]:
-            if not isinstance(item, dict) or item.get("kind") not in ("build", "test"):
+            result = ImplementationOutput.model_validate_json(subject.text)
+        except ValueError:
+            return (CheckRun(kind="build", status="not_run", detail="subject is malformed"),), (
+                "The implementation result is malformed; its validation cannot be trusted.",
+            )
+        reported = result.validation[:10]
+        if not reported:
+            return (), ()
+        lineage_ok = (
+            subject.producer_status == "verified"
+            and subject.producer_capability == "implementation"
+            and bool(subject.lineage_execution_id)
+        )
+        records: dict[str, CheckRecord] = {}
+        notes: list[str] = []
+        wanted = tuple(item.record_id for item in reported if item.record_id)
+        if lineage_ok and wanted and extras.checks is not None:
+            try:
+                records = await io.read(
+                    "check_record_read",
+                    lambda: extras.checks.get_many(context.initiative_id, wanted),
+                )
+            except IOStop:
+                if io.interrupted:
+                    raise
+                notes.append("Trusted check records were unavailable.")
+            except Exception:
+                notes.append("Trusted check records were unavailable.")
+        elif not lineage_ok:
+            notes.append(
+                "The implementation result has no verified producer and execution lineage; "
+                "its reported validation is unverified."
+            )
+        elif extras.checks is None:
+            notes.append("No trusted check store is configured; validation is unverified.")
+        runs: list[CheckRun] = []
+        for item in reported:
+            record = records.get(item.record_id or "")
+            problem = None
+            if record is None:
+                problem = "no trusted record"
+            elif (
+                record.initiative_id != context.initiative_id
+                or record.execution_id != subject.lineage_execution_id
+            ):
+                problem = "record belongs to a different execution"
+            elif (
+                record.kind != item.kind
+                or record.build_profile_id != item.build_profile_id
+                or record.repository_id != result.repository_id
+            ):
+                problem = "record does not match the reported check"
+            elif (item.status == "passed") != record.success or (
+                item.exit_code is not None and item.exit_code != record.exit_code
+            ):
+                problem = "reported status contradicts the recorded outcome"
+            elif record.mutated:
+                problem = "the command changed the content it checked"
+            elif result.content_identity is None or record.content_after != result.content_identity:
+                problem = "the check evaluated different content than the reported result"
+            if problem is not None:
+                runs.append(
+                    CheckRun(
+                        kind=item.kind,
+                        status="not_run",
+                        detail=f"unverified: {problem}"[:300],
+                        evidence_ids=("ev-1",),
+                    )
+                )
                 continue
-            status = item.get("status")
             runs.append(
                 CheckRun(
-                    kind=item["kind"],
-                    status=status if status in ("passed", "failed", "not_run") else "not_run",
-                    detail=f"recorded in the subject artifact (exit {item.get('exit_code')})",
+                    kind=item.kind,
+                    status="passed" if record.success else "failed",
+                    detail=f"trusted record {record.record_id} (exit {record.exit_code})",
                     evidence_ids=("ev-1",),
                 )
             )
-        return tuple(runs)
+        return tuple(runs), tuple(notes)
 
     @staticmethod
     def _needs_checks(subject: ArtifactSnapshot | None) -> bool:

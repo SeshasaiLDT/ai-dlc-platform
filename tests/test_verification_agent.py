@@ -4,6 +4,11 @@ import asyncio
 import json
 
 import pytest
+from support.capability_checks import (
+    make_record,
+    trusted_subject,
+    uploaded_subject,
+)
 from support.capability_runtime import (
     ScriptedModel,
     ScriptedTools,
@@ -19,6 +24,7 @@ from test_model_governance import World as GovWorld
 from ai_dlc.application.agent_harness import ExecutionStatus, ModelRole
 from ai_dlc.application.capability_agents.artifacts import ArtifactSnapshot
 from ai_dlc.application.capability_agents.base import Bound
+from ai_dlc.application.capability_agents.checks import InMemoryCheckRecordStore
 from ai_dlc.application.capability_agents.contracts import VerificationOutput
 from ai_dlc.application.capability_agents.verification import (
     VerificationAgent,
@@ -39,21 +45,21 @@ VALIDATION = [
 REQUIREMENTS = ReviewRequirements(True, False, True, False, False)
 
 
+STORE = InMemoryCheckRecordStore()
+
+
+def initiative_id():
+    return GovWorld(deployments={}).context.initiative_id
+
+
 def subject(validation=None, **kw):
-    body = json.dumps({"validation": VALIDATION if validation is None else validation})
-    fields = dict(
-        artifact_id="impl-1",
-        kind="implementation_result",
-        status="published",
-        sha256="b" * 64,
-        approved=False,
-        text=body,
-        prior_attempts=0,
-        predecessor_ids=(),
-        revision=1,
-        store_id="artifact-store",
+    """A genuine implementation result: validation backed by trusted, persisted records."""
+    runs = (
+        (("build", 0), ("test", 0))
+        if validation is None
+        else tuple((v["kind"], v["exit_code"]) for v in validation)
     )
-    return ArtifactSnapshot(**(fields | kw))
+    return trusted_subject(STORE, initiative_id(), runs, **kw)
 
 
 class Artifacts:
@@ -134,6 +140,7 @@ class Rig:
             governed,
             self.requirements,
             getattr(self, "recorder", None),
+            getattr(self, "extra_checks", STORE),
         )
         services = make_services(
             None,
@@ -338,3 +345,105 @@ def test_a_verification_is_recorded_through_the_independent_review_service(tmp_p
     # the review policy decides independence and evidence; the verdict was already computed
     assert body.verdict == "pass"
     assert body.review_record_id is not None and body.review_record_id.startswith("rev-")
+
+
+# -- Finding 1: validation facts come only from trusted records tied to this subject ----------
+
+
+def verdict(rig, snapshot, **kw):
+    out = rig.run([judge()], artifacts=Artifacts(snapshot), **kw)
+    return VerificationOutput.model_validate(out.output)
+
+
+def test_a_fabricated_uploaded_result_with_passing_checks_cannot_pass(rig):
+    claimed = [
+        {"kind": "build", "status": "passed", "exit_code": 0},
+        {"kind": "test", "status": "passed", "exit_code": 0},
+    ]
+    body = verdict(rig, uploaded_subject(claimed))
+    assert body.verdict == "inconclusive"
+    assert all(check.status == "not_run" for check in body.checks)
+    # Even claimed provenance fields on a digest-valid upload do not create trust.
+    claiming = uploaded_subject(claimed, producer_agent_id="implementation-agent")
+    assert verdict(rig, claiming).verdict == "inconclusive"
+
+
+def test_a_verified_producer_alone_does_not_establish_that_checks_ran(rig):
+    records_missing = trusted_subject(STORE, initiative_id(), persist=False, artifact_id="impl-9")
+    absent = type(STORE)()  # a store that has none of this subject's records
+    rig.extra_checks = absent
+    body = verdict(rig, records_missing)
+    assert body.verdict == "inconclusive"
+    assert all(check.status == "not_run" for check in body.checks)
+
+
+def test_no_verified_producer_or_lineage_means_unverified(rig):
+    for fields in (
+        {"producer_status": "reported"},
+        {"producer_status": "unavailable"},
+        {"lineage_execution_id": None},
+        {"producer_capability": "investigation"},
+    ):
+        body = verdict(rig, subject(**fields))
+        assert body.verdict == "inconclusive", fields
+        assert all(check.status == "not_run" for check in body.checks), fields
+
+
+def test_a_record_for_another_execution_or_content_or_profile_is_rejected(rig):
+    other_execution = subject(lineage_execution_id="exec-someone-else")
+    assert verdict(rig, other_execution).verdict == "inconclusive"
+    stale = trusted_subject(STORE, initiative_id(), identity="c" * 64)
+    # The reported content is c...; swap the stored record for one that evaluated different content.
+    import asyncio as _a
+
+    wrong = make_record(initiative_id(), kind="build", after="d" * 64)
+    _a.run(STORE.put_many((wrong,)))
+    body = verdict(rig, stale)
+    assert body.verdict == "inconclusive"
+    assert any("different content" in check.detail for check in body.checks) or all(
+        check.status != "passed" for check in body.checks
+    )
+
+
+def test_a_report_that_contradicts_its_record_is_not_trusted(rig):
+    # The record says exit 1; the reported result claims the same record passed.
+    record = make_record(initiative_id(), kind="build", exit_code=1)
+    import asyncio as _a
+
+    _a.run(STORE.put_many((record,)))
+    base = subject()
+    claimed = json.loads(base.text)
+    claimed["validation"] = [dict(claimed["validation"][0], record_id=record.record_id)]
+    forged = ArtifactSnapshot(**{**base.__dict__, "text": json.dumps(claimed)})
+    body = verdict(rig, forged)
+    assert body.verdict != "pass"
+    assert all(check.status != "passed" for check in body.checks)
+
+
+def test_malformed_or_mismatched_subjects_are_not_trusted(rig):
+    malformed = subject(text="{not json")
+    assert verdict(rig, malformed).verdict == "inconclusive"
+    wrong_repository = json.loads(subject().text)
+    wrong_repository["repository_id"] = "repo-z"
+    snapshot = subject(text=json.dumps(wrong_repository))
+    assert verdict(rig, snapshot).verdict == "inconclusive"
+
+
+def test_checks_for_the_exact_subject_support_a_pass_and_failures_block_one(rig):
+    assert verdict(rig, subject()).verdict == "pass"
+    failing = subject([{"kind": "test", "status": "failed", "exit_code": 1}])
+    assert verdict(rig, failing).verdict == "fail"
+
+
+def test_an_unavailable_check_store_cannot_yield_a_pass(rig):
+    class Broken:
+        async def get_many(self, initiative_id, ids):
+            raise RuntimeError("check_store_unavailable")
+
+        async def put_many(self, records):
+            raise RuntimeError("check_store_unavailable")
+
+    rig.extra_checks = Broken()
+    body = verdict(rig, subject())
+    assert body.verdict == "inconclusive" and body.authority == "advisory"
+    assert any("unavailable" in u.statement for u in body.uncertainties)

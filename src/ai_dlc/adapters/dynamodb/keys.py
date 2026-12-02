@@ -145,3 +145,7 @@ def partition_initiative(pk: str) -> str | None:
     if len(pieces) < 3 or pieces[0] != "INIT":
         raise ValueError("partition key is not initiative scoped")
     return pieces[1]
+
+
+def check_record_pk(initiative_id: str, record_id: str) -> str:
+    return f"{initiative(initiative_id)}#CHECK#{_id(record_id)}"

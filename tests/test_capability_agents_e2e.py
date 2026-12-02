@@ -305,7 +305,7 @@ def test_real_tracing_and_metrics_receive_capability_signals_without_content(sta
     assert "slow provider" not in rendered and "email provider" not in rendered
 
 
-def test_a_published_implementation_artifact_is_verified_by_an_independent_reviewer():
+def _verify_published(publish, checks):
     """Real artifact service plus registry-routed reviewer; the verdict stays advisory."""
     from support.operational import OWNER
     from test_artifact_registry import World as ArtifactWorld
@@ -322,19 +322,7 @@ def test_a_published_implementation_artifact_is_verified_by_an_independent_revie
     from ai_dlc.application.review import ModelProvenance, ReviewRequirements
 
     artifacts = ArtifactWorld()
-    recorded = {
-        "validation": [
-            {"kind": "build", "status": "passed", "exit_code": 0},
-            {"kind": "test", "status": "passed", "exit_code": 0},
-        ]
-    }
-    published = artifacts.publish(
-        artifacts.workspace(),
-        body=json.dumps(recorded).encode(),
-        kind="implementation_result",
-        title="Implementation result",
-        media_type="application/json",
-    )
+    published = publish(artifacts)
     resolved = artifacts.contexts.resolve(
         AuthenticatedRuntimeSelection(OWNER, A.initiative.id, "runtime", "corr-1")
     )
@@ -381,6 +369,8 @@ def test_a_published_implementation_artifact_is_verified_by_an_independent_revie
         Generators(),
         governed,
         ReviewRequirements(True, False, True, False, False),
+        None,
+        checks,
     )
     services = make_services(
         None,
@@ -401,9 +391,137 @@ def test_a_published_implementation_artifact_is_verified_by_an_independent_revie
         )
     )
     assert result.status is ExecutionStatus.SUCCEEDED, result.error
-    body = VerificationOutput.model_validate(result.output)
+    return published, VerificationOutput.model_validate(result.output), answered
+
+
+def test_a_fabricated_uploaded_implementation_result_cannot_pass_through_the_real_service():
+    from ai_dlc.application.capability_agents.checks import InMemoryCheckRecordStore
+
+    claimed = {
+        "validation": [
+            {"kind": "build", "status": "passed", "exit_code": 0},
+            {"kind": "test", "status": "passed", "exit_code": 0},
+        ]
+    }
+
+    def publish(artifacts):
+        return artifacts.publish(
+            artifacts.workspace(),
+            body=json.dumps(claimed).encode(),
+            kind="implementation_result",
+            title="Implementation result",
+            media_type="application/json",
+            reported_agent_id="implementation-agent",
+        )
+
+    published, body, answered = _verify_published(publish, InMemoryCheckRecordStore())
+    assert published.producer.status == "reported"  # a claim, never a platform observation
+    assert body.verdict == "inconclusive" and body.authority == "advisory"
+    assert all(check.status == "not_run" for check in body.checks)
+    assert body.subject.sha256 == published.sha256 and body.reviewer.independent
+
+
+def test_a_published_implementation_artifact_is_verified_by_an_independent_reviewer(tmp_path):
+    """Verified producer + lineage from a real step output, and a real persisted check record."""
+    from types import SimpleNamespace
+
+    from support.capability_checks import IDENTITY, make_record
+    from support.capability_samples import implementation_output
+    from support.operational import OWNER
+    from test_gateway import A
+
+    from ai_dlc.application.artifacts.service import ArtifactService, PublishStepOutput
+    from ai_dlc.application.capability_agents.checks import InMemoryCheckRecordStore
+    from ai_dlc.application.capability_agents.contracts import ImplementationOutput
+    from ai_dlc.application.workspace.service import CreateTask
+
+    store = InMemoryCheckRecordStore()
+    records = [
+        make_record(A.initiative.id, kind=kind, execution="exec-real") for kind in ("build", "test")
+    ]
+    asyncio.run(store.put_many(tuple(records)))
+    validation = [
+        {
+            "kind": r.kind,
+            "build_profile_id": r.build_profile_id,
+            "repository_id": r.repository_id,
+            "status": "passed",
+            "exit_code": 0,
+            "content_identity": IDENTITY,
+            "applies_to_final": True,
+            "record_id": r.record_id,
+            "verified": True,
+        }
+        for r in records
+    ]
+    output = ImplementationOutput.model_validate(
+        implementation_output(validation=validation, content_identity=IDENTITY)
+    ).model_dump(mode="json")
+
+    def publish(world):
+        where = world.workspace()
+        task = world.workspaces.create_task(
+            CreateTask(
+                initiative_id=where["initiative_id"],
+                workspace_id=where["workspace_id"],
+                title="Implement",
+            ),
+            OWNER,
+        )
+        repository = world.workspaces.repository
+        stored = repository.get_task(where["initiative_id"], where["workspace_id"], task.task_id)
+        repository.update_task(
+            stored.model_copy(
+                update={
+                    "plan_id": "plan-1",
+                    "plan_initiative_revision": 1,
+                    "execution_id": "exec-real",
+                    "execution_initiative_revision": 1,
+                }
+            ),
+            expected_revision=stored.revision,
+        )
+        step = SimpleNamespace(
+            step_id="implement",
+            state="succeeded",
+            result=SimpleNamespace(
+                output=output,
+                agent_id="implementation-agent",
+                capability=Capability.IMPLEMENTATION,
+                remote_task_id=None,
+                evidence_metadata=None,
+            ),
+            attempts=[
+                SimpleNamespace(outcome="succeeded", number=1, agent_id="implementation-agent")
+            ],
+        )
+        execution = SimpleNamespace(execution_id="exec-real", trace_id="trace-1", steps=[step])
+        # Only the execution-status edge is a double; publishing and reading are the real services.
+        service = ArtifactService(
+            world.workspaces,
+            world.artifacts.repository,
+            world.artifacts.bodies,
+            world.bindings,
+            recovery=SimpleNamespace(status=lambda request, principal: execution),
+            clock=world.clock,
+        )
+        world.artifacts = service
+        return service.publish_step_output(
+            PublishStepOutput(
+                **where,
+                task_id=task.task_id,
+                step_id="implement",
+                kind="implementation_result",
+                title="Implementation result",
+                store_id="deliverables",
+            ),
+            OWNER,
+        ).artifact
+
+    published, body, answered = _verify_published(publish, store)
+    assert (published.producer.status, published.lineage.execution_id) == ("verified", "exec-real")
     assert body.verdict == "pass" and body.authority == "advisory"
-    assert body.subject.artifact_id == published.artifact_id
+    assert [c.status for c in body.checks] == ["passed", "passed"]
     assert body.subject.sha256 == published.sha256 and body.subject.unchanged_during_review
     assert body.reviewer.deployment_id == "rev-b" and body.reviewer.independent
     assert answered == [("independent_reviewer", "rev-b")]

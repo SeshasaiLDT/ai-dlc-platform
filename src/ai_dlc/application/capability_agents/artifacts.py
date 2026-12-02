@@ -32,6 +32,11 @@ class ArtifactSnapshot:
     store_id: str = "artifact-store"
     producer_agent_id: str | None = None
     producer_model_id: str | None = None
+    # Platform-observed provenance (set only by publishing a succeeded step's own output).
+    # "verified" means the platform dispatched that agent; it says nothing about checks.
+    producer_status: str = "unavailable"
+    producer_capability: str | None = None
+    lineage_execution_id: str | None = None
     content_verified: bool = True  # the body hashes to the recorded digest
 
 
@@ -70,5 +75,8 @@ class ArtifactServiceReader:
             store_id=record.store_id,
             producer_agent_id=record.producer.agent_id,
             producer_model_id=record.model.model_id,
+            producer_status=record.producer.status,
+            producer_capability=record.producer.capability,
+            lineage_execution_id=record.lineage.execution_id if record.lineage else None,
             content_verified=hashlib.sha256(raw).hexdigest() == record.sha256,
         )

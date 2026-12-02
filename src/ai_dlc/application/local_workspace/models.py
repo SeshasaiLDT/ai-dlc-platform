@@ -258,6 +258,10 @@ class LocalDiff(WorkspaceModel):
     changed_files: tuple[RelativePath, ...] = Field(max_length=100)
     omitted_file_count: int = Field(ge=0)
     truncated: bool
+    # New files are not in a `git diff`; they are listed here and counted in the identity.
+    untracked_files: tuple[RelativePath, ...] = Field(default=(), max_length=100)
+    # SHA-256 over HEAD, staged and unstaged changes and untracked files (see the executor).
+    content_identity: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
 class FileList(WorkspaceModel):
@@ -296,6 +300,11 @@ class ProcessResult(WorkspaceModel):
     stderr: Annotated[str, StringConstraints(max_length=8192)]
     stdout_truncated: bool
     stderr_truncated: bool
+    build_profile_id: RepoId | None = None
+    # Workspace content identity immediately before and after the command ran. A command that
+    # changes relevant content (before != after) is reported, not hidden.
+    content_before: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
+    content_after: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
 class CommitResult(WorkspaceModel):
