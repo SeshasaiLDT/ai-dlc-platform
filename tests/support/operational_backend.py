@@ -30,6 +30,12 @@ class Bound:
     def __setattr__(self, name, value):
         setattr(self._repository, name, value)
 
+    def __delattr__(self, name):
+        # monkeypatch teardown removes an attribute it added (pytest >= 9.2); the patch
+        # was forwarded to the repository, so its removal is forwarded too.
+        # A test may patch the same name twice, so the override can already be gone.
+        vars(self._repository).pop(name, None)
+
     def _call(self, name, args, kwargs):
         self._passed.append((name, "initiative_id" in kwargs))
         kwargs.setdefault("initiative_id", self._initiative)
