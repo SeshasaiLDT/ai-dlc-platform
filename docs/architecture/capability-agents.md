@@ -110,3 +110,25 @@ behind each, **uncertainties** and **recommended next actions**.
   `denied` without any tool call.
 - **No initiative-specific logic.** A test fails if workflow-specific vocabulary appears in the
   package. A second initiative uses the same agent through its own profile and settings.
+
+## Change Impact agent (AIDLC-69)
+
+`ChangeImpactAgent` assesses what a proposed change touches across business process, application,
+API, data, upstream, downstream, operational and documentation impact.
+
+- **Initiative architecture context.** It reads the initiative's own design and architecture
+  knowledge sources (`knowledge_search`, filtered to the trusted initiative), issue history and
+  repository metadata. The prompt lists the logical sources the user is authorized to name.
+- **Every dimension is accounted for.** `coverage` must state each dimension exactly once, as
+  `assessed` or `not_assessed` with a reason, and an impact may only be reported for an assessed
+  dimension. A change that "as available" covers three dimensions says so about the other five.
+- **Supported versus unknown.** Each impact is `supported` (cited evidence shows it), `inferred`
+  (reasoned from cited evidence) or `unknown` (no basis). Supported and inferred impacts must cite
+  ledger evidence; unknowns carry none. `missing_context` lists what would change the answer.
+- **Attribution.** Sources and evidence keep their logical source ID, locator and content digest.
+  Denied and unavailable sources become uncertainties.
+- **Upstream input.** An earlier Investigation output may be passed as context. It is validated as
+  an `InvestigationOutput`, shown to the model as unverified, and never copied into this agent's
+  evidence ledger.
+- **Partial results** (a limit was reached) mark every dimension `not_assessed` and keep the
+  evidence already gathered.

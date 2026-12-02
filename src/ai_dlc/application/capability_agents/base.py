@@ -126,7 +126,12 @@ class CapabilityAgent:
 
     # -- hooks concrete agents may override ------------------------------------------------
 
-    def task_text(self, parsed: CapabilityInput, settings: InitiativeCapabilitySettings) -> str:
+    def task_text(
+        self,
+        parsed: CapabilityInput,
+        settings: InitiativeCapabilitySettings,
+        context: AgentContext,
+    ) -> str:
         data = parsed.model_dump(mode="json", exclude={"limits", "contract_version"})
         text = json.dumps(data, sort_keys=True)
         if len(text) > MAX_TASK_CHARS:
@@ -136,9 +141,17 @@ class CapabilityAgent:
             if settings.knowledge_query_hint
             else ""
         )
+        scopes = context.authorization.allowed_scopes
+        authorized = {
+            "jira_projects": sorted(scopes.jira_projects),
+            "servicenow_scopes": sorted(scopes.servicenow_scopes),
+            "repositories": sorted(scopes.repository_ids),
+            "knowledge_sources": sorted(scopes.knowledge_source_ids),
+        }
         return (
             f"Capability: {self.capability.value}. Request (reported by the requester, "
-            f"unverified):\n{text}{hint}"
+            f"unverified):\n{text}{hint}\nLogical sources you are authorized to name: "
+            f"{json.dumps(authorized, sort_keys=True)}"
         )
 
     def partial_fields(self) -> dict[str, Any]:
@@ -221,7 +234,7 @@ class CapabilityAgent:
         spec = EngineSpec(
             capability=self.capability.value,
             system_prompt=self.system_prompt,
-            task_text=self.task_text(parsed, settings) + prepared.notes,
+            task_text=self.task_text(parsed, settings, context) + prepared.notes,
             tool_names=tuple(sorted(allowed)),
             role=policy.model_role or self.contract.model_role,
             output_schema=DRAFT_FOR[self.contract.output_model].model_json_schema(),

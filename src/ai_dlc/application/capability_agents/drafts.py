@@ -58,7 +58,7 @@ class ChangeImpactDraft(Draft):
     missing_context: tuple[ShortText, ...] = Field(default=(), max_length=30)
 
     def has_substance(self) -> bool:
-        return bool(self.impacts)
+        return any(item.status == "assessed" for item in self.coverage)
 
 
 class CodeAnalysisDraft(Draft):
