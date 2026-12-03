@@ -11,6 +11,11 @@ from pydantic import ValidationError
 from ai_dlc.application.artifacts import service as artifacts
 from ai_dlc.application.artifacts.ports import ArtifactError
 from ai_dlc.application.audit import trail as audit
+from ai_dlc.application.console import access as console_access
+from ai_dlc.application.console import admin as console_admin
+from ai_dlc.application.console import approvals as console_approvals
+from ai_dlc.application.console import routing as console_routing
+from ai_dlc.application.console.errors import ConsoleError
 from ai_dlc.application.observability import metrics_query, trace_query
 from ai_dlc.application.planning import PlanError
 from ai_dlc.application.workspace import execution
@@ -55,6 +60,21 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "artifact.list": ("artifacts", workspace.ListWorkspaceItems, "list_workspace"),
     "artifact.list_task": ("artifacts", workspace.ListTaskItems, "list_task"),
     "artifact.reconcile": ("artifacts", artifacts.ReconcileArtifacts, "reconcile"),
+    # Epic AIDLC-10: browser-facing access, routing, approval review and administration.
+    "initiative.list": ("access", console_access.ListInitiatives, "list"),
+    "access.get": ("access", console_access.AccessRequest, "get"),
+    "route.resolve": ("routing", console_routing.RouteRequest, "resolve"),
+    "approval.list": ("approval_review", console_approvals.ListApprovals, "list"),
+    "approval.get": ("approval_review", console_approvals.ApprovalRef, "get"),
+    "approval.approve": ("approval_review", console_approvals.DecideApproval, "approve"),
+    "approval.reject": ("approval_review", console_approvals.DecideApproval, "reject"),
+    "initiative.options": ("administration", console_admin.InitiativeRef, "options"),
+    "initiative.get": ("administration", console_admin.InitiativeRef, "get"),
+    "initiative.validate": ("administration", console_admin.ProfileChange, "validate"),
+    "initiative.activate": ("administration", console_admin.ActivateConfiguration, "activate"),
+    "initiative.revisions": ("administration", console_admin.InitiativeRef, "revisions"),
+    "membership.list": ("administration", console_admin.InitiativeRef, "members"),
+    "membership.set": ("administration", console_admin.SetMembership, "set_member"),
 }
 
 
@@ -87,7 +107,7 @@ async def dispatch(dependencies, payload: dict, principal) -> tuple[int, dict]:
         result = getattr(service, method)(request, principal)
         if inspect.isawaitable(result):
             result = await result
-    except (WorkspaceError, PlanError, ArtifactError) as error:
+    except (WorkspaceError, PlanError, ArtifactError, ConsoleError) as error:
         return error_status(error.code), {"error": error.code}
     except (ValidationError, ValueError):
         return 400, {"error": "invalid_request"}

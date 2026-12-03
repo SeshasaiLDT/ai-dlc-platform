@@ -32,3 +32,19 @@ class InMemoryMembershipRepository:
                 key=lambda item: item.initiative_id,
             )
         )
+
+    # -- administration (the MembershipAdminRepository port) -----------------------------------
+
+    def list_initiative_memberships(self, initiative_id: str) -> tuple[InitiativeMembership, ...]:
+        return tuple(
+            sorted(
+                (m for m in self._records.values() if m.initiative_id == initiative_id),
+                key=lambda item: item.principal_id,
+            )
+        )
+
+    def find_membership(self, principal_id: str, initiative_id: str):
+        return self._records.get((principal_id, initiative_id))
+
+    def put_membership(self, membership: InitiativeMembership) -> None:
+        self._records[(membership.principal_id, membership.initiative_id)] = membership

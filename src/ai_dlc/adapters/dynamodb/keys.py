@@ -147,5 +147,9 @@ def partition_initiative(pk: str) -> str | None:
     return pieces[1]
 
 
+def approval_ref_pk(initiative_id: str, approval_id: str) -> str:
+    return f"{initiative(initiative_id)}#APPROVALREF#{part(approval_id)}"
+
+
 def check_record_pk(initiative_id: str, record_id: str) -> str:
     return f"{initiative(initiative_id)}#CHECK#{_id(record_id)}"

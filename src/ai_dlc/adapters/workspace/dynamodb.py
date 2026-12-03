@@ -349,16 +349,36 @@ class DynamoDbWorkspaceRepository:
 
     @_guard
     def link_approval(self, link, *, audit=()):
-        self._insert(
-            self._item(
-                keys.workspace_pk(link.initiative_id, link.workspace_id),
-                keys.approval_link_sk(link.task_id, link.approval_id),
-                "approval_link",
-                link,
-            ),
-            audit,
+        item = self._item(
+            keys.workspace_pk(link.initiative_id, link.workspace_id),
+            keys.approval_link_sk(link.task_id, link.approval_id),
+            "approval_link",
+            link,
         )
+        # The reverse reference lets an approver find the task an approval belongs to.
+        reverse = self._item(
+            keys.approval_ref_pk(link.initiative_id, link.approval_id),
+            keys.META,
+            "approval_ref",
+            link,
+        )
+        try:
+            self._table.transact(
+                [
+                    self._table.put_op(item, ("not_exists", "pk")),
+                    self._table.put_op(reverse),
+                    *audit_operations(self._table, audit),
+                ]
+            )
+        except TransactionRejected as error:
+            raise WorkspaceError(
+                "conflict" if error.failed and error.failed[0] else "workspace_storage_failed"
+            ) from None
         return link
+
+    @_guard
+    def find_approval_link(self, initiative_id, approval_id):
+        return self._load(ApprovalLink, keys.approval_ref_pk(initiative_id, approval_id), keys.META)
 
     @_guard
     def list_approvals(self, initiative_id, workspace_id, task_id, *, limit, cursor):

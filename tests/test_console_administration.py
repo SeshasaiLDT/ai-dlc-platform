@@ -1,0 +1,223 @@
+"""AIDLC-82: initiative configuration (validate, activate, history) and memberships."""
+
+import pytest
+from support.console import (
+    ADMIN,
+    ALPHA,
+    BETA,
+    BETA_ADMIN,
+    OWNER,
+    PEER,
+    REVIEWER,
+    STRANGER,
+    VIEWER,
+    ConsoleWorld,
+)
+
+from ai_dlc.application.console.access import AccessRequest
+from ai_dlc.application.console.admin import (
+    ActivateConfiguration,
+    InitiativeRef,
+    ProfileChange,
+    SetMembership,
+)
+from ai_dlc.application.console.errors import ConsoleError
+
+
+@pytest.fixture
+def world():
+    return ConsoleWorld()
+
+
+def code(call, *args):
+    with pytest.raises(ConsoleError) as caught:
+        call(*args)
+    return caught.value.code
+
+
+def edited(world, initiative=ALPHA, **policy):
+    document = world.initiatives.get(initiative).profile.model_dump(mode="json")
+    document["policies"]["jira_write"] = {"enabled": True, **policy}
+    return document
+
+
+def ref(initiative=ALPHA):
+    return InitiativeRef(initiative_id=initiative)
+
+
+# -- configuration ----------------------------------------------------------------------------
+
+
+def test_only_policy_managers_can_read_validate_or_activate(world):
+    admin = world.services.administration
+    document = edited(world, human_approval_required=True)
+    activate = ActivateConfiguration(initiative_id=ALPHA, profile=document, expected_revision=1)
+    for caller in (OWNER, PEER, VIEWER, REVIEWER, STRANGER, BETA_ADMIN):
+        assert code(admin.get, ref(), caller) == "authorization_failed"
+        assert code(
+            admin.validate, ProfileChange(initiative_id=ALPHA, profile=document), caller
+        ) == ("authorization_failed")
+        assert code(admin.activate, activate, caller) == "authorization_failed"
+    assert world.initiatives.get(ALPHA).current_revision == 1  # nothing changed
+
+
+def test_members_get_logical_choices_but_not_the_configuration(world):
+    options = world.services.administration.options(ref(), OWNER)
+    assert options.repositories[0].id == "repo-one" and options.name
+    assert code(world.services.administration.options, ref(BETA), OWNER) == "authorization_failed"
+
+
+def test_validation_reports_schema_and_readiness_findings_without_changing_anything(world):
+    admin = world.services.administration
+    good = admin.validate(ProfileChange(initiative_id=ALPHA, profile=edited(world)), ADMIN)
+    assert good.valid and good.current_revision == 1
+    bad = edited(world)
+    bad["policies"]["servicenow_write"] = {"enabled": True, "human_approval_required": False}
+    result = admin.validate(ProfileChange(initiative_id=ALPHA, profile=bad), ADMIN)
+    assert not result.valid
+    assert any(f.code == "write_policy_requires_integration" for f in result.findings)
+    broken = edited(world)
+    del broken["teams"]
+    schema = admin.validate(ProfileChange(initiative_id=ALPHA, profile=broken), ADMIN)
+    assert not schema.valid and schema.findings[0].validator == "schema"
+    assert "travel" not in schema.model_dump_json()  # field paths only, never submitted values
+    assert world.initiatives.get(ALPHA).current_revision == 1
+
+
+def test_activation_revalidates_checks_the_revision_and_records_history_and_audit(world):
+    admin = world.services.administration
+    invalid = edited(world)
+    invalid["policies"]["servicenow_write"] = {"enabled": True, "human_approval_required": False}
+    assert (
+        code(
+            admin.activate,
+            ActivateConfiguration(initiative_id=ALPHA, profile=invalid, expected_revision=1),
+            ADMIN,
+        )
+        == "validation_failed"
+    )
+    stale = ActivateConfiguration(initiative_id=ALPHA, profile=edited(world), expected_revision=7)
+    assert code(admin.activate, stale, ADMIN) == "stale_revision"
+    fresh = ActivateConfiguration(
+        initiative_id=ALPHA,
+        profile=edited(world, human_approval_required=True),
+        expected_revision=1,
+    )
+    view = admin.activate(fresh, ADMIN)
+    assert view.revision == 2
+    assert view.profile["policies"]["jira_write"]["human_approval_required"] is True
+    # Replaying the same request is now stale: a second administrator cannot overwrite blindly.
+    assert code(admin.activate, fresh, ADMIN) == "stale_revision"
+    history = admin.revisions(ref(), ADMIN)
+    assert history.current_revision == 2
+    assert [(r.revision, r.reason) for r in history.items] == [(2, "updated"), (1, "created")]
+    actions = world.audit_actions("initiative", ALPHA, ALPHA)
+    assert ("initiative.configuration_activated", ADMIN.subject_id) in actions
+    # The change applies to enforcement immediately.
+    assert (
+        world.services.access.get(AccessRequest(initiative_id=ALPHA), OWNER).initiative_revision
+        == 2
+    )
+
+
+def test_configuration_of_one_initiative_cannot_be_changed_through_another(world):
+    admin = world.services.administration
+    document = edited(world, BETA)
+    wrong = ActivateConfiguration(initiative_id=ALPHA, profile=document, expected_revision=1)
+    assert code(admin.activate, wrong, ADMIN) == "validation_failed"
+    cross = ActivateConfiguration(initiative_id=BETA, profile=document, expected_revision=1)
+    assert code(admin.activate, cross, ADMIN) == "authorization_failed"
+    assert world.initiatives.get(BETA).current_revision == 1
+
+
+def test_an_unavailable_audit_trail_stops_the_change(world):
+    class Down:
+        def event(self, **fields):
+            return fields
+
+        def record(self, event):
+            from ai_dlc.application.audit.trail import AuditError
+
+            raise AuditError("audit_unavailable")
+
+    world.services.administration._audit = Down()  # noqa: SLF001
+    change = ActivateConfiguration(
+        initiative_id=ALPHA,
+        profile=edited(world, human_approval_required=True),
+        expected_revision=1,
+    )
+    assert code(world.services.administration.activate, change, ADMIN) == "audit_unavailable"
+    assert world.initiatives.get(ALPHA).current_revision == 1
+
+
+# -- memberships ------------------------------------------------------------------------------
+
+
+def test_only_membership_managers_can_list_or_change_members(world):
+    admin = world.services.administration
+    change = SetMembership(initiative_id=ALPHA, principal_id="new-user", roles=("developer",))
+    for caller in (OWNER, VIEWER, REVIEWER, STRANGER, BETA_ADMIN):
+        assert code(admin.members, ref(), caller) == "authorization_failed"
+        assert code(admin.set_member, change, caller) == "authorization_failed"
+    assert world.memberships.find_membership("new-user", ALPHA) is None
+
+
+def test_membership_changes_are_versioned_audited_and_bounded(world):
+    admin = world.services.administration
+    created = admin.set_member(
+        SetMembership(initiative_id=ALPHA, principal_id="new-user", roles=("developer",)), ADMIN
+    )
+    assert created.roles == ("developer",)
+    listed = {m.principal_id: m for m in admin.members(ref(), ADMIN).items}
+    assert "new-user" in listed
+    # A concurrent change since the administrator looked is a conflict.
+    lost = SetMembership(
+        initiative_id=ALPHA, principal_id="new-user", roles=("viewer",), expected_etag="old"
+    )
+    assert code(admin.set_member, lost, ADMIN) == "stale_membership"
+    again = SetMembership(
+        initiative_id=ALPHA, principal_id="new-user", roles=("viewer",), expected_etag=created.etag
+    )
+    assert admin.set_member(again, ADMIN).roles == ("viewer",)
+    assert (
+        code(
+            admin.set_member,
+            SetMembership(initiative_id=ALPHA, principal_id="x", roles=("platform_admin",)),
+            ADMIN,
+        )
+        == "invalid_role"
+    )
+    assert (
+        code(
+            admin.set_member,
+            SetMembership(initiative_id=ALPHA, principal_id="x", roles=("nope",)),
+            ADMIN,
+        )
+        == "invalid_role"
+    )
+    own = SetMembership(
+        initiative_id=ALPHA, principal_id=ADMIN.subject_id, roles=("viewer",), expected_etag="x"
+    )
+    assert code(admin.set_member, own, ADMIN) == "cannot_modify_self"
+    actions = world.audit_actions("membership", "new-user", ALPHA)
+    assert actions.count(("initiative.membership_changed", ADMIN.subject_id)) == 2
+
+
+def test_revoking_access_takes_effect_on_the_next_request(world):
+    admin = world.services.administration
+    current = world.memberships.find_membership(PEER.subject_id, ALPHA)
+    from ai_dlc.application.console.admin import etag_of
+
+    admin.set_member(
+        SetMembership(
+            initiative_id=ALPHA,
+            principal_id=PEER.subject_id,
+            roles=("developer",),
+            enabled=False,
+            expected_etag=etag_of(current),
+        ),
+        ADMIN,
+    )
+    assert code(world.services.access.get, AccessRequest(initiative_id=ALPHA), PEER) == (
+        "authorization_failed"
+    )
