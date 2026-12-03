@@ -146,3 +146,25 @@ def test_a_configuration_is_validated_activated_and_listed_by_an_admin_only():
     assert activated[0] == 200, activated
     assert [item["revision"] for item in history[1]["items"]][0] == activated[1]["revision"]
     assert refused[0] == 403
+
+
+def test_an_administrator_can_list_and_change_members_of_the_composed_stack():
+    async def scenario():
+        ada = Client(FullStack(), "ada")
+        status, listed = await ada.call("membership.list", {"initiative_id": INITIATIVE})
+        assert status == 200, listed
+        dana = next(m for m in listed["items"] if m["principal_id"] == "dana")
+        change = {
+            "initiative_id": INITIATIVE,
+            "principal_id": "dana",
+            "roles": ["developer", "reviewer"],
+            "enabled": True,
+            "expected_etag": dana["etag"],
+        }
+        status, saved = await ada.call("membership.set", change)
+        assert status == 200, saved
+        assert saved["roles"] == ["developer", "reviewer"] and saved["audit_recorded"] is True
+        status, refused = await ada.call("membership.set", change)
+        assert (status, refused["error"]) == (409, "stale_membership")
+
+    asyncio.run(scenario())

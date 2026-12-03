@@ -49,7 +49,7 @@ def test_the_directory_lists_only_the_initiatives_the_caller_belongs_to(world):
 
 def test_a_disabled_membership_or_initiative_is_not_listed(world):
     world.memberships.put_membership(
-        InitiativeMembership(PEER.subject_id, ALPHA, (Role.DEVELOPER,), False)
+        InitiativeMembership(PEER.subject_id, ALPHA, (Role.DEVELOPER,), False), expected_version=1
     )
     assert world.services.access.list(ListInitiatives(), PEER).items == ()
     world.initiatives.disable(BETA)
@@ -70,7 +70,9 @@ def test_access_reflects_current_roles_and_is_denied_outside_the_initiative(worl
     assert not viewer.can_create_workspace
     assert code(access.get, AccessRequest(initiative_id=BETA), OWNER) == "authorization_failed"
     # A role change is visible on the very next call; nothing is cached for the browser.
-    world.memberships.put_membership(InitiativeMembership(OWNER.subject_id, ALPHA, (Role.VIEWER,)))
+    world.memberships.put_membership(
+        InitiativeMembership(OWNER.subject_id, ALPHA, (Role.VIEWER,)), expected_version=1
+    )
     assert not access.get(AccessRequest(initiative_id=ALPHA), OWNER).can_create_workspace
 
 

@@ -21,10 +21,10 @@ reject unknown fields.
 | 82 | `initiative.options` | `initiative_id` | logical repositories, Jira projects, artifact stores, workflows and the caller's capabilities | enabled members | `authorization_failed` |
 | 82 | `initiative.get` | `initiative_id` | `{status, revision, profile}` (logical settings only) | `initiative.policy.manage` | `authorization_failed` |
 | 82 | `initiative.validate` | `initiative_id`, `profile` | `{valid, findings[{severity, code, path, message, validator}], current_revision}`; changes nothing | `initiative.policy.manage` | `authorization_failed` |
-| 82 | `initiative.activate` | `initiative_id`, `profile`, `expected_revision` | `{status, revision, profile}` | `initiative.policy.manage` | `authorization_failed`, `validation_failed`, `stale_revision`, `audit_unavailable` |
+| 82 | `initiative.activate` | `initiative_id`, `profile`, `expected_revision` | `{status, revision, profile, audit_recorded}` | `initiative.policy.manage` | `authorization_failed`, `validation_failed`, `stale_revision`, `audit_unavailable`, `configuration_storage_failed` |
 | 82 | `initiative.revisions` | `initiative_id` | `{current_revision, items[{revision, reason, created_at, source_revision}]}` newest first | `initiative.policy.manage` | `authorization_failed` |
 | 82 | `membership.list` | `initiative_id` | `{items[{principal_id, roles, enabled, etag}]}` | `initiative.membership.manage` | `authorization_failed` |
-| 82 | `membership.set` | `initiative_id`, `principal_id`, `roles`, `enabled`, `expected_etag?` | the member | `initiative.membership.manage` | `authorization_failed`, `invalid_role`, `cannot_modify_self`, `stale_membership`, `audit_unavailable` |
+| 82 | `membership.set` | `initiative_id`, `principal_id`, `roles`, `enabled`, `expected_etag?` | the member, with `audit_recorded` | `initiative.membership.manage` | `authorization_failed`, `invalid_role`, `cannot_modify_self`, `stale_membership`, `audit_unavailable`, `membership_storage_failed` |
 
 ## Behaviour that matters
 
@@ -51,19 +51,59 @@ reject unknown fields.
 * **Concurrency.** `approval.approve/reject` need the version the reviewer saw; a changed approval
   is `stale_approval`, a decided one `approval_already_decided` (repeating your own decision is
   idempotent). `initiative.activate` needs `expected_revision`; `membership.set` needs the member's
-  `etag`.
+  `etag`. Both are enforced by the conditional write itself, not only by an earlier read:
+  `InitiativeRegistry.update(..., expected_revision=)` and
+  `put_membership(..., expected_version=)`.
 * **Configuration.** Activation validates again on the server, so skipping `initiative.validate`
-  cannot activate an invalid profile; warnings do not block. The audit event is recorded before the
-  change, so an unavailable audit trail stops it. Profiles hold logical settings only; provider
+  cannot activate an invalid profile; warnings do not block. Profiles hold logical settings only; provider
   credentials and physical resources are in Resource Bindings and secrets, which no operation reads
   or writes. Rollback and disabling an initiative are not exposed.
 * **Memberships.** Administrators cannot change their own membership, cannot grant
   `platform_admin`, and every change is audited. Memberships are keyed by subject only (not
-  provider), as in the existing authorization model. Removal is `enabled: false`.
+  provider), as in the existing authorization model. Removal is `enabled: false`. The `etag` is the
+  member's version, which advances on every successful change.
+
+## Audit outcomes for configuration and membership changes
+
+The audit trail is a separate store from the registry and from memberships, so a change and its
+events are **not atomic**. Events of one request share a correlation ID.
+
+| Step | Configuration action | Membership action | Result |
+| --- | --- | --- | --- |
+| Before the write | `initiative.configuration_activation_requested` | `initiative.membership_change_requested` | `unknown` |
+| Committed | `initiative.configuration_activated` (actual `from_revision`, `to_revision`) | `initiative.membership_changed` | `success` |
+| Lost a competing write | `initiative.configuration_activation_failed` | `initiative.membership_change_failed` | `failure`, `stale_*` |
+| Store failed, outcome not known | same `..._failed` action | same `..._failed` action | `unknown`, `*_storage_failed` |
+
+* If the first event cannot be written the request answers `audit_unavailable` and nothing changes.
+* If a committed change's success event (or the registry's own event) cannot be written, the
+  request still succeeds, with `audit_recorded: false`. It must not be repeated. The
+  `..._requested` event with no matching outcome is what to reconcile against the revision history
+  or the membership; `AuditTrail.failures` counts the loss. Nothing retries the missing event.
+* A process that dies between the write and the outcome event leaves the same unmatched request.
+* A request rejected before the write (authorization, validation, a version already stale when
+  read) records none of these events.
+
+## Durable membership storage (separate prerequisite)
+
+Only `InMemoryMembershipRepository` exists: it enforces the contract within one process and loses
+memberships and versions on restart. A deployment must supply a durable
+`MembershipAdminRepository` that:
+
+* compares and writes in one atomic step (for DynamoDB, a condition expression), never a read
+  followed by a write;
+* with `expected_version=None`, writes only if no record exists for the key;
+* otherwise writes only if the stored version equals `expected_version`;
+* raises `MembershipVersionConflictError` when the condition fails, changing nothing;
+* persists a version that increases on every successful write and is never reused, including
+  after a record is removed.
+
+The initiative registry likewise has only an in-memory repository; a durable
+`InitiativeRevisionRepository` must keep `append_revision` conditional on `expected_current`.
 
 ## What a deployment must supply
 
-`MembershipAdminRepository` (a durable one; only in-memory exists), an approval repository
+A durable `MembershipAdminRepository` (see above), an approval repository
 (`ApprovalRepository`, with the human-identity verifier), the same `contexts`, `authorization`,
 `InitiativeRegistry` and `AuditTrail` as the host, and, for Auto routing, a `DeterministicRouter`,
 the `AgentRegistry`, and optionally a `ClassifierFallback` over a governed model provider.

@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 from ai_dlc.domain.initiative import InitiativeProfile
 
 from .errors import (
+    InitiativeEventDeliveryError,
     InitiativeIdentityMismatchError,
     InitiativeNotFoundError,
+    InitiativeRevisionConflictError,
     InitiativeRevisionNotFoundError,
 )
 from .models import (
@@ -63,23 +65,43 @@ class InitiativeRegistry:
             records = tuple(record for record in records if record.status == status)
         return tuple(sorted(records, key=lambda record: record.id))
 
-    def update(self, initiative_id: str, profile: InitiativeProfile) -> RegisteredInitiative:
+    def update(
+        self,
+        initiative_id: str,
+        profile: InitiativeProfile,
+        *,
+        expected_revision: int | None = None,
+    ) -> RegisteredInitiative:
+        """Append the next revision.
+
+        With ``expected_revision`` the write happens only if that is still the current revision,
+        and a failure to publish the event afterwards is raised as
+        ``InitiativeEventDeliveryError`` so the caller knows the change was committed.
+        """
         if profile.initiative.id != initiative_id:
             raise InitiativeIdentityMismatchError(initiative_id, profile.initiative.id)
         current = self.get(initiative_id)
+        if expected_revision is not None and current.current_revision != expected_revision:
+            raise InitiativeRevisionConflictError(initiative_id)
         now = self._now()
         new_number = current.current_revision + 1
         revision = ConfigurationRevision(
             initiative_id, new_number, profile, now, ConfigurationRevisionReason.UPDATED
         )
         updated = replace(current, profile=profile, current_revision=new_number, updated_at=now)
+        # Conditional on `current`, which carries the revision checked above.
         self._repository.append_revision(updated, revision, expected_current=current)
-        self._emit(
-            RegistryEventType.INITIATIVE_UPDATED,
-            updated,
-            before=current.status,
-            prior_revision=current.current_revision,
-        )
+        try:
+            self._emit(
+                RegistryEventType.INITIATIVE_UPDATED,
+                updated,
+                before=current.status,
+                prior_revision=current.current_revision,
+            )
+        except Exception as error:
+            if expected_revision is None:
+                raise
+            raise InitiativeEventDeliveryError(initiative_id, updated) from error
         return updated
 
     def get_revision(self, initiative_id: str, revision: int) -> ConfigurationRevision:

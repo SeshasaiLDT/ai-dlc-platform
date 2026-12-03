@@ -2,18 +2,27 @@
 
 * Reading, validating and activating configuration reuse ``InitiativeRegistry`` (revisions, the
   atomic append) and ``InitiativeValidationService``. Activation validates again on the server, so
-  a client that skipped validation cannot activate an invalid profile. ``expected_revision`` makes
-  a change made since the administrator last looked a conflict, never an overwrite.
+  a client that skipped validation cannot activate an invalid profile.
+* ``expected_revision`` and a member's ``etag`` are enforced by the conditional write itself, so a
+  competing change is a conflict, never an overwrite.
 * A profile holds only logical settings (repository, tool, model, policy). Provider credentials and
   physical resources live in Resource Bindings and secrets, which no operation here can read.
-* Every state change records an audit event *before* it is applied, so an unavailable audit trail
-  stops the change.
+* The audit trail is a separate store, so a change and its events are not atomic. Each change
+  writes, under one correlation ID:
+
+  1. ``..._requested`` (result ``unknown``) before the write. If it cannot be written, nothing
+     changes and retrying is safe.
+  2. after the write, either the success event (only for a committed change) or ``..._failed``
+     (``failure`` for a conflict, ``unknown`` when the store's outcome is not known).
+
+  If step 2 fails after a commit, the response still succeeds with ``audit_recorded: false``: the
+  change must not look safe to repeat. The unmatched ``..._requested`` event is the trace to
+  reconcile, and ``AuditTrail.failures`` counts it.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
+from dataclasses import dataclass
 from uuid import uuid4
 
 from pydantic import Field, ValidationError
@@ -26,8 +35,15 @@ from ai_dlc.application.authorization import (
     AuthorizationDeniedError,
     AuthorizationRequest,
 )
+from ai_dlc.application.authorization.ports import (
+    MembershipVersionConflictError,
+    VersionedMembership,
+)
 from ai_dlc.application.initiative_validation.models import ValidationSeverity
-from ai_dlc.application.initiatives.errors import InitiativeRegistryError
+from ai_dlc.application.initiatives.errors import (
+    InitiativeEventDeliveryError,
+    InitiativeRevisionConflictError,
+)
 from ai_dlc.application.planning.models import Identifier
 from ai_dlc.domain.identity import (
     AdminPermission,
@@ -75,6 +91,8 @@ class ConfigurationView(ContractModel):
     status: str
     revision: int
     profile: dict
+    # Set on activation only. False: committed, but the audit outcome could not be recorded.
+    audit_recorded: bool | None = None
 
 
 class RevisionView(ContractModel):
@@ -113,6 +131,8 @@ class MemberView(ContractModel):
     enabled: bool
     # Opaque version of this member's record; send it back to change it.
     etag: str
+    # Set on change only. False: committed, but the audit outcome could not be recorded.
+    audit_recorded: bool | None = None
 
 
 class MemberList(ContractModel):
@@ -127,11 +147,31 @@ class SetMembership(InitiativeRef):
     expected_etag: str | None = None
 
 
-def etag_of(membership: InitiativeMembership | None) -> str:
-    if membership is None:
-        return "absent"
-    data = json.dumps([sorted(r.value for r in membership.roles), membership.enabled])
-    return hashlib.sha256(data.encode()).hexdigest()[:16]
+def etag_of(record: VersionedMembership | None) -> str:
+    return "absent" if record is None else f"v{record.version}"
+
+
+def member_view(record: VersionedMembership, *, audit_recorded: bool | None = None) -> MemberView:
+    membership = record.membership
+    return MemberView(
+        principal_id=membership.principal_id,
+        roles=tuple(sorted(r.value for r in membership.roles)),
+        enabled=membership.enabled,
+        etag=etag_of(record),
+        audit_recorded=audit_recorded,
+    )
+
+
+@dataclass(frozen=True)
+class _Change:
+    """One administrative change, tying its audit events together."""
+
+    principal: Principal
+    initiative_id: str
+    initiative_revision: int
+    target_type: str
+    target_id: str
+    correlation_id: str
 
 
 class InitiativeAdmin:
@@ -166,25 +206,42 @@ class InitiativeAdmin:
             raise ConsoleError("authorization_failed") from None
         return trusted
 
-    def _record(self, principal, trusted, action, target_type, target_id, details) -> None:
+    def _change(self, principal, trusted, target_type: str, target_id: str) -> _Change:
+        return _Change(
+            principal=principal,
+            initiative_id=trusted.resolution.authorization.initiative_id,
+            initiative_revision=trusted.initiative_revision,
+            target_type=target_type,
+            target_id=target_id,
+            correlation_id=uuid4().hex,
+        )
+
+    def _event(self, change: _Change, action: str, result: str, details, reason_code=None):
+        return self._audit.event(
+            actor=Actor.user(change.principal),
+            action=action,
+            target_type=change.target_type,
+            target_id=change.target_id,
+            initiative_id=change.initiative_id,
+            result=result,
+            reason_code=reason_code,
+            correlation_id=change.correlation_id,
+            initiative_revision=change.initiative_revision,
+            details=details,
+        )
+
+    def _intend(self, change: _Change, action: str, details) -> None:
+        """Before the write. Raising here guarantees nothing changed."""
         if self._audit is None:
             raise ConsoleError("audit_unavailable")
         try:
-            self._audit.record(
-                self._audit.event(
-                    actor=Actor.user(principal),
-                    action=action,
-                    target_type=target_type,
-                    target_id=target_id,
-                    initiative_id=trusted.resolution.authorization.initiative_id,
-                    result="success",
-                    correlation_id=uuid4().hex,
-                    initiative_revision=trusted.initiative_revision,
-                    details=details,
-                )
-            )
+            self._audit.record(self._event(change, action, "unknown", details))
         except AuditError:
             raise ConsoleError("audit_unavailable") from None
+
+    def _outcome(self, change, action, result, details, reason_code=None) -> bool:
+        """After the write was tried. Never raises for a trail failure."""
+        return self._audit.try_record(self._event(change, action, result, details, reason_code))
 
     # -- configuration ----------------------------------------------------------------------
 
@@ -286,26 +343,39 @@ class InitiativeAdmin:
         findings, profile = self._findings(request)
         if profile is None or any(f.severity == ValidationSeverity.ERROR.value for f in findings):
             raise ConsoleError("validation_failed")
-        self._record(
-            principal,
-            trusted,
+        change = self._change(principal, trusted, "initiative", request.initiative_id)
+        expected = request.expected_revision
+        planned = {"from_revision": expected, "to_revision": expected + 1}
+        self._intend(change, "initiative.configuration_activation_requested", planned)
+        failed = "initiative.configuration_activation_failed"
+        published = True
+        try:
+            updated = self._registry.update(
+                request.initiative_id, profile, expected_revision=expected
+            )
+        except InitiativeEventDeliveryError as error:
+            updated, published = error.committed, False
+        except InitiativeRevisionConflictError:
+            self._outcome(change, failed, "failure", planned, "stale_revision")
+            raise ConsoleError("stale_revision") from None
+        except Exception:
+            self._outcome(change, failed, "unknown", planned, "configuration_storage_failed")
+            raise ConsoleError("configuration_storage_failed") from None
+        recorded = self._outcome(
+            change,
             "initiative.configuration_activated",
-            "initiative",
-            request.initiative_id,
+            "success",
             {
-                "from_revision": current.current_revision,
-                "to_revision": current.current_revision + 1,
+                "from_revision": updated.current_revision - 1,
+                "to_revision": updated.current_revision,
             },
         )
-        try:
-            updated = self._registry.update(request.initiative_id, profile)
-        except InitiativeRegistryError:
-            raise ConsoleError("stale_revision") from None
         return ConfigurationView(
             initiative_id=request.initiative_id,
             status=updated.status.value,
             revision=updated.current_revision,
             profile=updated.profile.model_dump(mode="json"),
+            audit_recorded=recorded and published,
         )
 
     def revisions(self, request: InitiativeRef, principal: Principal) -> RevisionList:
@@ -333,13 +403,8 @@ class InitiativeAdmin:
         )
         return MemberList(
             items=tuple(
-                MemberView(
-                    principal_id=m.principal_id,
-                    roles=tuple(sorted(r.value for r in m.roles)),
-                    enabled=m.enabled,
-                    etag=etag_of(m),
-                )
-                for m in self._memberships.list_initiative_memberships(request.initiative_id)
+                member_view(record)
+                for record in self._memberships.list_initiative_memberships(request.initiative_id)
             )
         )
 
@@ -362,22 +427,23 @@ class InitiativeAdmin:
         updated = InitiativeMembership(
             request.principal_id, request.initiative_id, roles, request.enabled
         )
-        self._record(
-            principal,
-            trusted,
-            "initiative.membership_changed",
-            "membership",
-            request.principal_id,
-            {
-                "roles": sorted(r.value for r in roles),
-                "enabled": request.enabled,
-                "created": existing is None,
-            },
-        )
-        self._memberships.put_membership(updated)
-        return MemberView(
-            principal_id=updated.principal_id,
-            roles=tuple(sorted(r.value for r in updated.roles)),
-            enabled=updated.enabled,
-            etag=etag_of(updated),
-        )
+        change = self._change(principal, trusted, "membership", request.principal_id)
+        details = {
+            "roles": sorted(r.value for r in updated.roles),
+            "enabled": request.enabled,
+            "created": existing is None,
+        }
+        self._intend(change, "initiative.membership_change_requested", details)
+        failed = "initiative.membership_change_failed"
+        try:
+            saved = self._memberships.put_membership(
+                updated, expected_version=None if existing is None else existing.version
+            )
+        except MembershipVersionConflictError:
+            self._outcome(change, failed, "failure", details, "stale_membership")
+            raise ConsoleError("stale_membership") from None
+        except Exception:
+            self._outcome(change, failed, "unknown", details, "membership_storage_failed")
+            raise ConsoleError("membership_storage_failed") from None
+        recorded = self._outcome(change, "initiative.membership_changed", "success", details)
+        return member_view(saved, audit_recorded=recorded)
