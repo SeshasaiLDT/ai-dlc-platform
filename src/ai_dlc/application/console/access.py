@@ -23,6 +23,7 @@ class ListInitiatives(ContractModel):
 class InitiativeSummary(ContractModel):
     initiative_id: str
     name: str
+    description: str | None = None
     revision: int
     roles: tuple[str, ...]
 
@@ -85,6 +86,7 @@ class AccessService:
                 InitiativeSummary(
                     initiative_id=registered.id,
                     name=registered.profile.initiative.name,
+                    description=registered.profile.initiative.description,
                     revision=registered.current_revision,
                     roles=tuple(sorted(role.value for role in membership.roles)),
                 )
