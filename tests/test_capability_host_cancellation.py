@@ -239,7 +239,7 @@ def test_the_owner_cancels_active_local_work_and_it_is_interrupted():
             assert reply.status_code == 200
             assert reply.json()["result"]["status"]["state"] == "TASK_STATE_CANCELED"
             done = await asyncio.wait_for(sent, BOUND)
-            assert done.json()["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+            assert done.json()["result"]["task"]["status"]["state"] == "TASK_STATE_CANCELED"
             assert rig.interrupted == [task_id]  # asyncio cancellation reached the provider call
             assert await rig.state(task_id) == TaskState.TASK_STATE_CANCELED
             again = await rig.cancel(task_id, "owner")  # repeated: deterministic, no change
@@ -276,7 +276,7 @@ def test_cancelling_after_completion_is_deterministic_and_changes_nothing():
         async with running(rig) as (sent, task_id):
             rig.release.set()
             finished = await asyncio.wait_for(sent, BOUND)
-            terminal = finished.json()["result"]["status"]["state"]
+            terminal = finished.json()["result"]["task"]["status"]["state"]
             late = await rig.cancel(task_id, "owner")
             assert late.status_code == 409
             assert late.json() == {"error": "task_not_cancelable"}

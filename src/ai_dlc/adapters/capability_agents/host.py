@@ -18,7 +18,7 @@ from typing import Any
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import TaskStore
-from a2a.types import CancelTaskRequest, SendMessageRequest, Task
+from a2a.types import CancelTaskRequest, SendMessageRequest, SendMessageResponse, Task
 from a2a.utils.errors import TaskNotCancelableError, TaskNotFoundError
 from google.protobuf import json_format
 
@@ -79,6 +79,14 @@ class CapabilityHostApp:
                 state = self._preflight(principal, params)
                 call = ServerCallContext(user=user, state={"principal": principal, **state})
                 result = await self._handler.on_message_send(params, call)
+                # SendMessage answers with the protocol's `SendMessageResponse` envelope, so the
+                # official SDK client (the orchestrator's) can parse it. CancelTask answers a bare
+                # Task.
+                result = (
+                    SendMessageResponse(task=result)
+                    if isinstance(result, Task)
+                    else SendMessageResponse(message=result)
+                )
             else:
                 result = await self._cancel(principal, user, params)
             return 200, {

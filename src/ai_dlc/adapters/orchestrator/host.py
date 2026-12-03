@@ -70,6 +70,11 @@ class Dependencies:
     metrics: object | None = None
     # AuditQueryService: read-only. No operation changes or removes an audit event.
     audit: object | None = None
+    # Epic AIDLC-10 console services (ai_dlc.application.console); each absent one answers 503.
+    access: object | None = None
+    routing: object | None = None
+    approval_review: object | None = None
+    administration: object | None = None
     # Optional Tracer: one `api.request` span per authenticated invocation.
     tracer: object | None = None
 

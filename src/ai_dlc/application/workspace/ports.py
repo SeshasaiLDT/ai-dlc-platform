@@ -105,6 +105,8 @@ class WorkspaceRepository(Protocol):
 
     def link_approval(self, link: ApprovalLink, *, audit=()) -> ApprovalLink: ...
 
+    def find_approval_link(self, initiative_id: str, approval_id: str) -> ApprovalLink | None: ...
+
     def list_approvals(
         self,
         initiative_id: str,

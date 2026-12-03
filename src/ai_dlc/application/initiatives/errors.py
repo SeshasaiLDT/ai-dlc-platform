@@ -30,3 +30,11 @@ class InitiativeRevisionNotFoundError(InitiativeRegistryError):
 class InitiativeRevisionConflictError(InitiativeRegistryError):
     def __init__(self, initiative_id: str) -> None:
         super().__init__(f"initiative '{initiative_id}' changed during the operation; retry")
+
+
+class InitiativeEventDeliveryError(InitiativeRegistryError):
+    """The change IS committed; only publishing its event failed. Never repeat the write."""
+
+    def __init__(self, initiative_id: str, committed) -> None:
+        super().__init__(f"initiative '{initiative_id}' changed but its event was not delivered")
+        self.committed = committed

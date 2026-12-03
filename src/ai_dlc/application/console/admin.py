@@ -1,0 +1,449 @@
+"""Initiative administration (AIDLC-82): configuration and memberships.
+
+* Reading, validating and activating configuration reuse ``InitiativeRegistry`` (revisions, the
+  atomic append) and ``InitiativeValidationService``. Activation validates again on the server, so
+  a client that skipped validation cannot activate an invalid profile.
+* ``expected_revision`` and a member's ``etag`` are enforced by the conditional write itself, so a
+  competing change is a conflict, never an overwrite.
+* A profile holds only logical settings (repository, tool, model, policy). Provider credentials and
+  physical resources live in Resource Bindings and secrets, which no operation here can read.
+* The audit trail is a separate store, so a change and its events are not atomic. Each change
+  writes, under one correlation ID:
+
+  1. ``..._requested`` (result ``unknown``) before the write. If it cannot be written, nothing
+     changes and retrying is safe.
+  2. after the write, either the success event (only for a committed change) or ``..._failed``
+     (``failure`` for a conflict, ``unknown`` when the store's outcome is not known).
+
+  If step 2 fails after a commit, the response still succeeds with ``audit_recorded: false``: the
+  change must not look safe to repeat. The unmatched ``..._requested`` event is the trace to
+  reconcile, and ``AuditTrail.failures`` counts it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from uuid import uuid4
+
+from pydantic import Field, ValidationError
+
+from ai_dlc.application.agent_harness.models import ContractModel
+from ai_dlc.application.audit.models import Actor
+from ai_dlc.application.audit.trail import AuditError
+from ai_dlc.application.authorization import (
+    AdminAction,
+    AuthorizationDeniedError,
+    AuthorizationRequest,
+)
+from ai_dlc.application.authorization.ports import (
+    MembershipVersionConflictError,
+    VersionedMembership,
+)
+from ai_dlc.application.initiative_validation.models import ValidationSeverity
+from ai_dlc.application.initiatives.errors import (
+    InitiativeEventDeliveryError,
+    InitiativeRevisionConflictError,
+)
+from ai_dlc.application.planning.models import Identifier
+from ai_dlc.domain.identity import (
+    AdminPermission,
+    InitiativeMembership,
+    Principal,
+    Role,
+)
+from ai_dlc.domain.initiative import InitiativeProfile
+
+from .access import AccessService
+from .errors import ConsoleError
+
+ASSIGNABLE_ROLES = frozenset(Role) - {Role.PLATFORM_ADMIN}
+
+
+class InitiativeRef(ContractModel):
+    initiative_id: Identifier
+
+
+class ProfileChange(InitiativeRef):
+    profile: dict = Field(max_length=64)
+
+
+class ActivateConfiguration(ProfileChange):
+    expected_revision: int = Field(ge=1, strict=True)
+
+
+class Finding(ContractModel):
+    severity: str
+    code: str
+    path: str | None
+    message: str
+    validator: str
+
+
+class ValidationResult(ContractModel):
+    initiative_id: str
+    valid: bool
+    findings: tuple[Finding, ...]
+    current_revision: int
+
+
+class ConfigurationView(ContractModel):
+    initiative_id: str
+    status: str
+    revision: int
+    profile: dict
+    # Set on activation only. False: committed, but the audit outcome could not be recorded.
+    audit_recorded: bool | None = None
+
+
+class RevisionView(ContractModel):
+    revision: int
+    reason: str
+    created_at: str
+    source_revision: int | None
+
+
+class RevisionList(ContractModel):
+    current_revision: int
+    items: tuple[RevisionView, ...]
+
+
+class RepositoryOption(ContractModel):
+    id: str
+    name: str
+    access: str
+
+
+class InitiativeOptions(ContractModel):
+    """Logical choices every member needs to fill in an action; no settings, no credentials."""
+
+    initiative_id: str
+    name: str
+    repositories: tuple[RepositoryOption, ...]
+    jira_projects: tuple[str, ...]
+    artifact_stores: tuple[str, ...]
+    workflows: tuple[str, ...]
+    capabilities: tuple[str, ...]
+
+
+class MemberView(ContractModel):
+    principal_id: str
+    roles: tuple[str, ...]
+    enabled: bool
+    # Opaque version of this member's record; send it back to change it.
+    etag: str
+    # Set on change only. False: committed, but the audit outcome could not be recorded.
+    audit_recorded: bool | None = None
+
+
+class MemberList(ContractModel):
+    items: tuple[MemberView, ...]
+
+
+class SetMembership(InitiativeRef):
+    principal_id: str = Field(min_length=1, max_length=256)
+    roles: tuple[str, ...] = Field(max_length=6)
+    enabled: bool = True
+    # None creates a member; otherwise it must match what the administrator saw.
+    expected_etag: str | None = None
+
+
+def etag_of(record: VersionedMembership | None) -> str:
+    return "absent" if record is None else f"v{record.version}"
+
+
+def member_view(record: VersionedMembership, *, audit_recorded: bool | None = None) -> MemberView:
+    membership = record.membership
+    return MemberView(
+        principal_id=membership.principal_id,
+        roles=tuple(sorted(r.value for r in membership.roles)),
+        enabled=membership.enabled,
+        etag=etag_of(record),
+        audit_recorded=audit_recorded,
+    )
+
+
+@dataclass(frozen=True)
+class _Change:
+    """One administrative change, tying its audit events together."""
+
+    principal: Principal
+    initiative_id: str
+    initiative_revision: int
+    target_type: str
+    target_id: str
+    correlation_id: str
+
+
+class InitiativeAdmin:
+    def __init__(
+        self,
+        access: AccessService,
+        authorization,
+        registry,
+        validation,
+        memberships,
+        audit=None,
+    ):
+        self._access, self._authorization = access, authorization
+        self._registry, self._validation = registry, validation
+        self._memberships, self._audit = memberships, audit
+
+    # -- authorization and audit ------------------------------------------------------------
+
+    def _require(self, principal: Principal, initiative_id: str, permission: AdminPermission):
+        trusted = self._access.trusted(principal, initiative_id)
+        try:
+            self._authorization.require(
+                AuthorizationRequest(
+                    principal=principal,
+                    initiative_id=initiative_id,
+                    action=AdminAction(permission),
+                ),
+                profile=trusted.resolution.profile,
+                initiative_revision=trusted.initiative_revision,
+            )
+        except AuthorizationDeniedError:
+            raise ConsoleError("authorization_failed") from None
+        return trusted
+
+    def _change(self, principal, trusted, target_type: str, target_id: str) -> _Change:
+        return _Change(
+            principal=principal,
+            initiative_id=trusted.resolution.authorization.initiative_id,
+            initiative_revision=trusted.initiative_revision,
+            target_type=target_type,
+            target_id=target_id,
+            correlation_id=uuid4().hex,
+        )
+
+    def _event(self, change: _Change, action: str, result: str, details, reason_code=None):
+        return self._audit.event(
+            actor=Actor.user(change.principal),
+            action=action,
+            target_type=change.target_type,
+            target_id=change.target_id,
+            initiative_id=change.initiative_id,
+            result=result,
+            reason_code=reason_code,
+            correlation_id=change.correlation_id,
+            initiative_revision=change.initiative_revision,
+            details=details,
+        )
+
+    def _intend(self, change: _Change, action: str, details) -> None:
+        """Before the write. Raising here guarantees nothing changed."""
+        if self._audit is None:
+            raise ConsoleError("audit_unavailable")
+        try:
+            self._audit.record(self._event(change, action, "unknown", details))
+        except AuditError:
+            raise ConsoleError("audit_unavailable") from None
+
+    def _outcome(self, change, action, result, details, reason_code=None) -> bool:
+        """After the write was tried. Never raises for a trail failure."""
+        return self._audit.try_record(self._event(change, action, result, details, reason_code))
+
+    # -- configuration ----------------------------------------------------------------------
+
+    def options(self, request: InitiativeRef, principal: Principal) -> InitiativeOptions:
+        trusted = self._access.trusted(principal, request.initiative_id)
+        profile = trusted.resolution.profile
+        git = profile.integrations.git
+        return InitiativeOptions(
+            initiative_id=request.initiative_id,
+            name=profile.initiative.name,
+            repositories=tuple(
+                RepositoryOption(id=r.id, name=r.name, access=r.access.value)
+                for r in (git.repositories if git.enabled else ())
+            ),
+            jira_projects=tuple(
+                profile.integrations.jira.projects if profile.integrations.jira.enabled else ()
+            ),
+            artifact_stores=tuple(store.id for store in profile.artifacts.stores),
+            workflows=tuple(w.id for w in profile.routing.workflows if w.enabled),
+            capabilities=tuple(
+                sorted(c.value for c in trusted.resolution.authorization.capabilities)
+            ),
+        )
+
+    def get(self, request: InitiativeRef, principal: Principal) -> ConfigurationView:
+        self._require(principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE)
+        registered = self._registry.get(request.initiative_id)
+        return ConfigurationView(
+            initiative_id=request.initiative_id,
+            status=registered.status.value,
+            revision=registered.current_revision,
+            profile=registered.profile.model_dump(mode="json"),
+        )
+
+    def validate(self, request: ProfileChange, principal: Principal) -> ValidationResult:
+        self._require(principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE)
+        current = self._registry.get(request.initiative_id).current_revision
+        findings, _ = self._findings(request)
+        return ValidationResult(
+            initiative_id=request.initiative_id,
+            valid=not any(f.severity == "error" for f in findings),
+            findings=findings,
+            current_revision=current,
+        )
+
+    def _findings(self, request: ProfileChange):
+        try:
+            profile = InitiativeProfile.model_validate(request.profile)
+        except ValidationError as error:
+            # Field paths and messages only; never the submitted values.
+            return (
+                tuple(
+                    Finding(
+                        severity="error",
+                        code="invalid_profile",
+                        path=".".join(str(part) for part in item["loc"]) or None,
+                        message=str(item["msg"])[:200],
+                        validator="schema",
+                    )
+                    for item in error.errors()[:50]
+                ),
+                None,
+            )
+        if profile.initiative.id != request.initiative_id:
+            return (
+                (
+                    Finding(
+                        severity="error",
+                        code="initiative_mismatch",
+                        path="initiative.id",
+                        message="The profile belongs to a different initiative.",
+                        validator="schema",
+                    ),
+                ),
+                None,
+            )
+        report = self._validation.validate(profile)
+        return (
+            tuple(
+                Finding(
+                    severity=f.severity.value,
+                    code=f.code,
+                    path=f.path,
+                    message=f.message,
+                    validator=f.validator,
+                )
+                for f in report.findings
+            ),
+            profile,
+        )
+
+    def activate(self, request: ActivateConfiguration, principal: Principal) -> ConfigurationView:
+        trusted = self._require(
+            principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE
+        )
+        current = self._registry.get(request.initiative_id)
+        if current.current_revision != request.expected_revision:
+            raise ConsoleError("stale_revision")
+        findings, profile = self._findings(request)
+        if profile is None or any(f.severity == ValidationSeverity.ERROR.value for f in findings):
+            raise ConsoleError("validation_failed")
+        change = self._change(principal, trusted, "initiative", request.initiative_id)
+        expected = request.expected_revision
+        planned = {"from_revision": expected, "to_revision": expected + 1}
+        self._intend(change, "initiative.configuration_activation_requested", planned)
+        failed = "initiative.configuration_activation_failed"
+        published = True
+        try:
+            updated = self._registry.update(
+                request.initiative_id, profile, expected_revision=expected
+            )
+        except InitiativeEventDeliveryError as error:
+            updated, published = error.committed, False
+        except InitiativeRevisionConflictError:
+            self._outcome(change, failed, "failure", planned, "stale_revision")
+            raise ConsoleError("stale_revision") from None
+        except Exception:
+            self._outcome(change, failed, "unknown", planned, "configuration_storage_failed")
+            raise ConsoleError("configuration_storage_failed") from None
+        recorded = self._outcome(
+            change,
+            "initiative.configuration_activated",
+            "success",
+            {
+                "from_revision": updated.current_revision - 1,
+                "to_revision": updated.current_revision,
+            },
+        )
+        return ConfigurationView(
+            initiative_id=request.initiative_id,
+            status=updated.status.value,
+            revision=updated.current_revision,
+            profile=updated.profile.model_dump(mode="json"),
+            audit_recorded=recorded and published,
+        )
+
+    def revisions(self, request: InitiativeRef, principal: Principal) -> RevisionList:
+        self._require(principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE)
+        current = self._registry.get(request.initiative_id).current_revision
+        items = self._registry.list_revisions(request.initiative_id)
+        return RevisionList(
+            current_revision=current,
+            items=tuple(
+                RevisionView(
+                    revision=item.revision,
+                    reason=item.reason.value,
+                    created_at=item.created_at.isoformat(),
+                    source_revision=item.source_revision,
+                )
+                for item in reversed(items)
+            ),
+        )
+
+    # -- memberships ------------------------------------------------------------------------
+
+    def members(self, request: InitiativeRef, principal: Principal) -> MemberList:
+        self._require(
+            principal, request.initiative_id, AdminPermission.INITIATIVE_MEMBERSHIP_MANAGE
+        )
+        return MemberList(
+            items=tuple(
+                member_view(record)
+                for record in self._memberships.list_initiative_memberships(request.initiative_id)
+            )
+        )
+
+    def set_member(self, request: SetMembership, principal: Principal) -> MemberView:
+        trusted = self._require(
+            principal, request.initiative_id, AdminPermission.INITIATIVE_MEMBERSHIP_MANAGE
+        )
+        try:
+            roles = tuple(Role(role) for role in request.roles)
+        except ValueError:
+            raise ConsoleError("invalid_role") from None
+        if not set(roles) <= ASSIGNABLE_ROLES:
+            raise ConsoleError("invalid_role")
+        # An administrator cannot lock themselves out or change their own grants.
+        if request.principal_id == principal.subject_id:
+            raise ConsoleError("cannot_modify_self")
+        existing = self._memberships.find_membership(request.principal_id, request.initiative_id)
+        if etag_of(existing) != (request.expected_etag or "absent"):
+            raise ConsoleError("stale_membership")
+        updated = InitiativeMembership(
+            request.principal_id, request.initiative_id, roles, request.enabled
+        )
+        change = self._change(principal, trusted, "membership", request.principal_id)
+        details = {
+            "roles": sorted(r.value for r in updated.roles),
+            "enabled": request.enabled,
+            "created": existing is None,
+        }
+        self._intend(change, "initiative.membership_change_requested", details)
+        failed = "initiative.membership_change_failed"
+        try:
+            saved = self._memberships.put_membership(
+                updated, expected_version=None if existing is None else existing.version
+            )
+        except MembershipVersionConflictError:
+            self._outcome(change, failed, "failure", details, "stale_membership")
+            raise ConsoleError("stale_membership") from None
+        except Exception:
+            self._outcome(change, failed, "unknown", details, "membership_storage_failed")
+            raise ConsoleError("membership_storage_failed") from None
+        recorded = self._outcome(change, "initiative.membership_changed", "success", details)
+        return member_view(saved, audit_recorded=recorded)
