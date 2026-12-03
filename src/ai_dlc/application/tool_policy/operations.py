@@ -42,6 +42,8 @@ class GitOperation(StrEnum):
     PREPARE_WORKSPACE = "prepare_workspace"
     LOCAL_CHECKOUT = "local_checkout"
     LOCAL_STATUS = "local_status"
+    LOCAL_LIST_FILES = "local_list_files"
+    LOCAL_READ_FILE = "local_read_file"
     LOCAL_DIFF = "local_diff"
     LOCAL_APPLY_PATCH = "local_apply_patch"
     LOCAL_BUILD = "local_build"
@@ -82,6 +84,8 @@ _RISK: dict[tuple[ToolKind, str], ToolOperationRisk] = {
     (ToolKind.GIT, GitOperation.PREPARE_WORKSPACE): ToolOperationRisk.READ,
     (ToolKind.GIT, GitOperation.LOCAL_CHECKOUT): ToolOperationRisk.WRITE,
     (ToolKind.GIT, GitOperation.LOCAL_STATUS): ToolOperationRisk.READ,
+    (ToolKind.GIT, GitOperation.LOCAL_LIST_FILES): ToolOperationRisk.READ,
+    (ToolKind.GIT, GitOperation.LOCAL_READ_FILE): ToolOperationRisk.READ,
     (ToolKind.GIT, GitOperation.LOCAL_DIFF): ToolOperationRisk.READ,
     (ToolKind.GIT, GitOperation.LOCAL_APPLY_PATCH): ToolOperationRisk.WRITE,
     (ToolKind.GIT, GitOperation.LOCAL_BUILD): ToolOperationRisk.WRITE,

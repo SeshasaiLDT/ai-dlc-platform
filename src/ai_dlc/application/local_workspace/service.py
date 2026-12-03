@@ -40,12 +40,16 @@ from .models import (
     CommitResult,
     CommitWorkspaceRequest,
     DiffWorkspaceRequest,
+    FileContent,
+    FileList,
+    ListFilesRequest,
     LocalDiff,
     LocalStatus,
     LocalWorkspaceOperation,
     PatchResult,
     PrepareWorkspaceRequest,
     ProcessResult,
+    ReadFileRequest,
     StatusWorkspaceRequest,
     TestWorkspaceRequest,
     TrustedCommitHandoff,
@@ -378,6 +382,12 @@ class GovernedWorkspaceService:
             request, StatusWorkspaceRequest
         ):
             return self._executor.status(record, context.timeout_seconds)
+        if operation is LocalWorkspaceOperation.LIST_FILES and isinstance(
+            request, ListFilesRequest
+        ):
+            return self._executor.list_files(record, request.prefix, context.timeout_seconds)
+        if operation is LocalWorkspaceOperation.READ_FILE and isinstance(request, ReadFileRequest):
+            return self._executor.read_file(record, request.path, context.timeout_seconds)
         if operation is LocalWorkspaceOperation.DIFF and isinstance(request, DiffWorkspaceRequest):
             return self._executor.diff(record, context.timeout_seconds)
         if operation is LocalWorkspaceOperation.APPLY_PATCH and isinstance(
@@ -406,13 +416,16 @@ class GovernedWorkspaceService:
             )
             if command is None:
                 raise WorkspaceFailure("RUNTIME_CONFIGURATION")
-            return self._executor.run_configured(
+            ran = self._executor.run_configured(
                 record,
                 operation.value,
                 configured_argv(command),
                 build.working_directory,
                 context.timeout_seconds,
             )
+            if isinstance(ran, ProcessResult):
+                ran = ran.model_copy(update={"build_profile_id": build.id})
+            return ran
         if operation is LocalWorkspaceOperation.COMMIT and isinstance(
             request, CommitWorkspaceRequest
         ):
@@ -430,6 +443,8 @@ class GovernedWorkspaceService:
             LocalWorkspaceOperation.CLEANUP: WorkspaceInfo,
             LocalWorkspaceOperation.CHECKOUT: WorkspaceInfo,
             LocalWorkspaceOperation.STATUS: LocalStatus,
+            LocalWorkspaceOperation.LIST_FILES: FileList,
+            LocalWorkspaceOperation.READ_FILE: FileContent,
             LocalWorkspaceOperation.DIFF: LocalDiff,
             LocalWorkspaceOperation.APPLY_PATCH: PatchResult,
             LocalWorkspaceOperation.BUILD: ProcessResult,
@@ -446,6 +461,10 @@ class GovernedWorkspaceService:
             for path in (*data.staged_files, *data.modified_files, *data.untracked_files)
         ):
             raise ValueError("executor returned invalid status path")
+        if isinstance(data, FileList) and any(not valid_relative_path(p) for p in data.files):
+            raise ValueError("executor returned invalid file path")
+        if isinstance(data, FileContent) and not valid_relative_path(data.path):
+            raise ValueError("executor returned invalid file path")
         if isinstance(data, (LocalDiff, PatchResult)) and any(
             not valid_relative_path(path) for path in data.changed_files
         ):

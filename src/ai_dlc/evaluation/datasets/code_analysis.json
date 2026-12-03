@@ -1,0 +1,242 @@
+{
+  "capability": "code_analysis",
+  "cases": [
+    {
+      "case_id": "ca-pos-java-cart",
+      "scenario": "pos",
+      "title": "Analyse a Java cart module",
+      "initiative": {
+        "id": "retail-pos",
+        "base": "travel-platform",
+        "repository_id": "pos-service",
+        "language": "java",
+        "build_profile_id": "pos-build"
+      },
+      "input": {
+        "objective": "Find what a tax change affects"
+      },
+      "tools": {
+        "workspace_prepare": {
+          "state": "active"
+        },
+        "workspace_list_files": {
+          "files": [
+            "src/main/Cart.java",
+            "src/test/CartTest.java",
+            "pom.xml"
+          ]
+        },
+        "workspace_read_file": {
+          "path": "src/main/Cart.java",
+          "content": "class Cart {}",
+          "truncated": false
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "workspace_prepare",
+          "arguments": {
+            "repository_id": "pos-service"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_list_files",
+          "arguments": {
+            "repository_id": "pos-service",
+            "prefix": "src"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "affected_files": [
+              {
+                "path": "src/main/Cart.java",
+                "repository_id": "pos-service",
+                "reason": "computes line tax",
+                "evidence_ids": [
+                  "ev-2"
+                ]
+              }
+            ],
+            "tests": [
+              {
+                "path": "src/test/CartTest.java",
+                "status": "existing",
+                "note": "covers cart totals",
+                "evidence_ids": [
+                  "ev-2"
+                ]
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed",
+          "read_only": true,
+          "repositories.0.language": "java"
+        },
+        "min_items": {
+          "affected_files": 1,
+          "tests": 1
+        }
+      },
+      "rubric_notes": "Language comes from the initiative profile; files must appear in cited evidence."
+    },
+    {
+      "case_id": "ca-nonpos-python-booking",
+      "scenario": "non_pos",
+      "title": "Analyse a Python booking module",
+      "initiative": {
+        "id": "booking-api",
+        "base": "travel-platform",
+        "repository_id": "booking-service",
+        "language": "python",
+        "build_profile_id": "booking-build"
+      },
+      "input": {
+        "objective": "Find what the currency change affects"
+      },
+      "tools": {
+        "workspace_prepare": {
+          "state": "active"
+        },
+        "workspace_list_files": {
+          "files": [
+            "app/booking.py",
+            "tests/test_booking.py"
+          ]
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "workspace_prepare",
+          "arguments": {
+            "repository_id": "booking-service"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_list_files",
+          "arguments": {
+            "repository_id": "booking-service"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "affected_files": [
+              {
+                "path": "app/booking.py",
+                "repository_id": "booking-service",
+                "reason": "owns pricing",
+                "evidence_ids": [
+                  "ev-2"
+                ]
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "outcome": "completed",
+          "repositories.0.language": "python"
+        },
+        "min_items": {
+          "affected_files": 1
+        }
+      },
+      "rubric_notes": "Same agent, different language, configuration only."
+    },
+    {
+      "case_id": "ca-nonpos-invented-file-repaired",
+      "scenario": "non_pos",
+      "title": "A file never seen is rejected and repaired",
+      "initiative": {
+        "id": "field-ops",
+        "base": "field-operations",
+        "repository_id": "ops-runbooks",
+        "language": "markdown",
+        "build_profile_id": "runbook-check"
+      },
+      "input": {
+        "objective": "Find affected runbooks"
+      },
+      "tools": {
+        "workspace_prepare": {
+          "state": "active"
+        },
+        "workspace_list_files": {
+          "files": [
+            "runbooks/escalation.md"
+          ]
+        }
+      },
+      "model_script": [
+        {
+          "action": "tool",
+          "tool": "workspace_prepare",
+          "arguments": {
+            "repository_id": "ops-runbooks"
+          }
+        },
+        {
+          "action": "tool",
+          "tool": "workspace_list_files",
+          "arguments": {
+            "repository_id": "ops-runbooks"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "affected_files": [
+              {
+                "path": "runbooks/invented.md",
+                "repository_id": "ops-runbooks",
+                "reason": "x",
+                "evidence_ids": [
+                  "ev-2"
+                ]
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        },
+        {
+          "action": "final",
+          "output": {
+            "affected_files": [
+              {
+                "path": "runbooks/escalation.md",
+                "repository_id": "ops-runbooks",
+                "reason": "x",
+                "evidence_ids": [
+                  "ev-2"
+                ]
+              }
+            ],
+            "summary": "evaluation summary"
+          }
+        }
+      ],
+      "rubric": {
+        "equals": {
+          "iterations.repair_attempts": 1
+        },
+        "min_items": {
+          "affected_files": 1
+        }
+      },
+      "rubric_notes": "Affected-file claims are grounded in evidence; an invented path forces a repair."
+    }
+  ]
+}

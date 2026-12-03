@@ -1,10 +1,13 @@
 """Finite local Git/build/test operations with containment and bounded output."""
 
+import hashlib
 import re
 from pathlib import Path
 
 from ai_dlc.application.local_workspace.models import (
     CommitResult,
+    FileContent,
+    FileList,
     LocalDiff,
     LocalStatus,
     PatchResult,
@@ -22,6 +25,11 @@ _MAX_DIFF_FILES = 100
 _MAX_PATCH_BYTES = 65536
 _MAX_DIFF_PATCH_BYTES = 32768
 _MAX_FILE_PATCH_BYTES = 4096
+_MAX_LISTED_FILES = 200
+_MAX_READ_BYTES = 16384
+_MAX_IDENTITY_FILES = 2000
+_MAX_IDENTITY_FILE_BYTES = 4 * 1024 * 1024
+_MAX_IDENTITY_DIFF_BYTES = 8 * 1024 * 1024
 
 
 def contained_path(record: WorkspaceRecord, relative: str, *, allow_missing: bool = False) -> Path:
@@ -170,6 +178,95 @@ class SubprocessWorkspaceExecutor:
             clean=total == 0,
         )
 
+    def list_files(
+        self, record: WorkspaceRecord, prefix: str | None, timeout_seconds: float
+    ) -> FileList:
+        """Tracked files only, from Git's index; the prefix is a validated relative path."""
+        if prefix is not None:
+            contained_path(record, prefix)
+        args = ("ls-files", "-z", "--", prefix) if prefix else ("ls-files", "-z")
+        result = self._git(record, args, timeout_seconds, limit=1048576)
+        self._ok(result)
+        if result.stdout_truncated:
+            raise WorkspaceFailure("EXECUTION_FAILED")
+        names = result.stdout.rstrip("\0").split("\0") if result.stdout else []
+        names = [name for name in names if valid_relative_path(name)]
+        selected = names[:_MAX_LISTED_FILES]
+        return FileList(
+            repository_id=record.key.repository_id,
+            files=tuple(selected),
+            omitted_file_count=len(names) - len(selected),
+            truncated=len(names) > len(selected),
+        )
+
+    def read_file(self, record: WorkspaceRecord, path: str, timeout_seconds: float) -> FileContent:
+        """A contained regular text file, bounded. Symlinks and traversal are refused."""
+        self._active(record)
+        target = contained_path(record, path)
+        if not target.is_file():
+            raise WorkspaceFailure("INVALID_ARGUMENT")
+        size = target.stat().st_size
+        with target.open("rb") as handle:
+            data = handle.read(_MAX_READ_BYTES + 1)
+        if b"\0" in data:
+            raise WorkspaceFailure("INVALID_ARGUMENT")  # binary content is not read
+        truncated = len(data) > _MAX_READ_BYTES
+        text = data[:_MAX_READ_BYTES].decode("utf-8", errors="ignore")
+        return FileContent(
+            repository_id=record.key.repository_id,
+            path=path,
+            content=text,
+            size_bytes=size,
+            truncated=truncated,
+        )
+
+    def content_identity(self, record: WorkspaceRecord, timeout_seconds: float) -> str:
+        """Digest of the exact reviewable content: HEAD, index, working tree and untracked files.
+
+        Staged and unstaged edits, new files and a moved HEAD all change it; ignored files do not.
+        Bounded; anything it cannot cover completely (too large, too many files, unreadable) raises
+        so that callers fail closed instead of trusting a partial identity.
+        """
+        head = self._git(record, ("rev-parse", "HEAD"), timeout_seconds)
+        self._ok(head)
+        diff = self._git(
+            record,
+            ("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", "--"),
+            timeout_seconds,
+            limit=_MAX_IDENTITY_DIFF_BYTES,
+        )
+        self._ok(diff)
+        index = self._git(record, ("ls-files", "-s", "-z"), timeout_seconds, limit=1048576)
+        self._ok(index)
+        untracked = self._git(
+            record,
+            ("ls-files", "--others", "--exclude-standard", "-z"),
+            timeout_seconds,
+            limit=1048576,
+        )
+        self._ok(untracked)
+        if diff.stdout_truncated or index.stdout_truncated or untracked.stdout_truncated:
+            raise WorkspaceFailure("EXECUTION_FAILED")
+        names = untracked.stdout.rstrip("\0").split("\0") if untracked.stdout else []
+        if len(names) > _MAX_IDENTITY_FILES:
+            raise WorkspaceFailure("EXECUTION_FAILED")
+        digest = hashlib.sha256()
+        for label, value in (("head", head.stdout), ("diff", diff.stdout), ("index", index.stdout)):
+            digest.update(
+                f"{label}\0{len(value)}\0".encode() + value.encode("utf-8", "surrogateescape")
+            )
+        for name in sorted(names):
+            path = contained_path(record, name)
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or path.stat().st_size > _MAX_IDENTITY_FILE_BYTES
+            ):
+                raise WorkspaceFailure("EXECUTION_FAILED")
+            digest.update(f"untracked\0{name}\0".encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        return digest.hexdigest()
+
     def diff(self, record: WorkspaceRecord, timeout_seconds: float) -> LocalDiff:
         names = self._git(
             record,
@@ -208,7 +305,22 @@ class SubprocessWorkspaceExecutor:
             changed_files=tuple(selected),
             omitted_file_count=omitted,
             truncated=truncated,
+            untracked_files=self._untracked(record, timeout_seconds),
+            content_identity=self.content_identity(record, timeout_seconds),
         )
+
+    def _untracked(self, record: WorkspaceRecord, timeout_seconds: float) -> tuple[str, ...]:
+        result = self._git(
+            record,
+            ("ls-files", "--others", "--exclude-standard", "-z"),
+            timeout_seconds,
+            limit=1048576,
+        )
+        self._ok(result)
+        names = result.stdout.rstrip("\0").split("\0") if result.stdout else []
+        if result.stdout_truncated or any(not valid_relative_path(name) for name in names):
+            raise WorkspaceFailure("EXECUTION_FAILED")
+        return tuple(sorted(names)[:100])
 
     def apply_patch(
         self, record: WorkspaceRecord, patch: str, timeout_seconds: float
@@ -239,6 +351,7 @@ class SubprocessWorkspaceExecutor:
         timeout_seconds: float,
     ) -> ProcessResult:
         self._active(record)
+        before = self.content_identity(record, timeout_seconds)
         cwd = record.root if working_directory == "." else contained_path(record, working_directory)
         if not cwd.is_dir():
             raise WorkspaceFailure("INVALID_ARGUMENT")
@@ -259,6 +372,8 @@ class SubprocessWorkspaceExecutor:
             stderr=output.stderr,
             stdout_truncated=output.stdout_truncated,
             stderr_truncated=output.stderr_truncated,
+            content_before=before,
+            content_after=self.content_identity(record, timeout_seconds),
         )
 
     def commit(

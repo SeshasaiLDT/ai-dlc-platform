@@ -201,6 +201,15 @@ CATALOG: dict[str, MetricDefinition] = {
         _m("model.quota.exhausted", "counter", "Count", ["initiative"], "Quota blocks."),
         _m("model.accounting.unknown", "counter", "Count", ["initiative"],
            "Invocations whose usage or cost could not be determined."),
+        # capability agents (counts only; never prompts, outputs or source content)
+        _m("capability.reasoning_steps", "counter", "Count", ["initiative"],
+           "Model reasoning steps used by capability agent runs."),
+        _m("capability.tool_calls", "counter", "Count", ["initiative"],
+           "Governed tool calls made by capability agent runs."),
+        _m("capability.repair_attempts", "counter", "Count", ["initiative"],
+           "Structured-output repair attempts in capability agent runs."),
+        _m("capability.limit_exhausted", "counter", "Count", ["initiative"],
+           "Capability agent runs stopped by an iteration, time or review limit."),
         # agent health
         _m("agents.registered", "gauge", "Count", ["status"],
            "Registered agents by last reported health status (or `disabled`), however old "
@@ -538,12 +547,19 @@ class GatewayMetricsSink:
 
 
 class MetricsTelemetry:
-    """Harness TelemetryProvider: model usage and cost indicators from model governance."""
+    """Harness TelemetryProvider: model usage, cost and capability-agent run indicators."""
 
-    _NAMES = frozenset(name for name in CATALOG if name.startswith("model.")) - {
-        "model.calls",
-        "model.call.duration_ms",
-    }
+    _NAMES = (
+        frozenset(name for name in CATALOG if name.startswith("model."))
+        - {"model.calls", "model.call.duration_ms"}
+    ) | frozenset(
+        {
+            "capability.reasoning_steps",
+            "capability.tool_calls",
+            "capability.repair_attempts",
+            "capability.limit_exhausted",
+        }
+    )
 
     def __init__(self, metrics: Metrics):
         self.metrics = metrics

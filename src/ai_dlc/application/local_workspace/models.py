@@ -50,6 +50,8 @@ class LocalWorkspaceOperation(StrEnum):
     PREPARE = "prepare"
     CHECKOUT = "checkout"
     STATUS = "status"
+    LIST_FILES = "list_files"
+    READ_FILE = "read_file"
     DIFF = "diff"
     APPLY_PATCH = "apply_patch"
     BUILD = "build"
@@ -62,6 +64,8 @@ POLICY_OPERATIONS: dict[LocalWorkspaceOperation, GitOperation] = {
     LocalWorkspaceOperation.PREPARE: GitOperation.PREPARE_WORKSPACE,
     LocalWorkspaceOperation.CHECKOUT: GitOperation.LOCAL_CHECKOUT,
     LocalWorkspaceOperation.STATUS: GitOperation.LOCAL_STATUS,
+    LocalWorkspaceOperation.LIST_FILES: GitOperation.LOCAL_LIST_FILES,
+    LocalWorkspaceOperation.READ_FILE: GitOperation.LOCAL_READ_FILE,
     LocalWorkspaceOperation.DIFF: GitOperation.LOCAL_DIFF,
     LocalWorkspaceOperation.APPLY_PATCH: GitOperation.LOCAL_APPLY_PATCH,
     LocalWorkspaceOperation.BUILD: GitOperation.LOCAL_BUILD,
@@ -96,6 +100,30 @@ class StatusWorkspaceRequest(RepoRequest):
 
 class DiffWorkspaceRequest(RepoRequest):
     pass
+
+
+class ListFilesRequest(RepoRequest):
+    """Tracked files under an optional repository-relative prefix. Never a host path."""
+
+    prefix: RelativePath | None = None
+
+    @field_validator("prefix")
+    @classmethod
+    def safe_prefix(cls, value: str | None) -> str | None:
+        if value is not None and not valid_relative_path(value):
+            raise ValueError("invalid prefix")
+        return value
+
+
+class ReadFileRequest(RepoRequest):
+    path: RelativePath
+
+    @field_validator("path")
+    @classmethod
+    def safe_path(cls, value: str) -> str:
+        if not valid_relative_path(value):
+            raise ValueError("invalid path")
+        return value
 
 
 class ApplyPatchRequest(RepoRequest):
@@ -138,6 +166,8 @@ REQUEST_TYPES: dict[LocalWorkspaceOperation, type[WorkspaceModel]] = {
     LocalWorkspaceOperation.PREPARE: PrepareWorkspaceRequest,
     LocalWorkspaceOperation.CHECKOUT: CheckoutWorkspaceRequest,
     LocalWorkspaceOperation.STATUS: StatusWorkspaceRequest,
+    LocalWorkspaceOperation.LIST_FILES: ListFilesRequest,
+    LocalWorkspaceOperation.READ_FILE: ReadFileRequest,
     LocalWorkspaceOperation.DIFF: DiffWorkspaceRequest,
     LocalWorkspaceOperation.APPLY_PATCH: ApplyPatchRequest,
     LocalWorkspaceOperation.BUILD: BuildWorkspaceRequest,
@@ -228,6 +258,29 @@ class LocalDiff(WorkspaceModel):
     changed_files: tuple[RelativePath, ...] = Field(max_length=100)
     omitted_file_count: int = Field(ge=0)
     truncated: bool
+    # New files are not in a `git diff`; they are listed here and counted in the identity.
+    untracked_files: tuple[RelativePath, ...] = Field(default=(), max_length=100)
+    # SHA-256 over HEAD, staged and unstaged changes and untracked files (see the executor).
+    content_identity: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
+
+
+class FileList(WorkspaceModel):
+    kind: Literal["files"] = "files"
+    source: Literal["local_workspace"] = "local_workspace"
+    repository_id: RepoId
+    files: tuple[RelativePath, ...] = Field(max_length=200)
+    omitted_file_count: int = Field(ge=0)
+    truncated: bool
+
+
+class FileContent(WorkspaceModel):
+    kind: Literal["file"] = "file"
+    source: Literal["local_workspace"] = "local_workspace"
+    repository_id: RepoId
+    path: RelativePath
+    content: Annotated[str, StringConstraints(max_length=16384)]
+    size_bytes: int = Field(ge=0)
+    truncated: bool
 
 
 class PatchResult(WorkspaceModel):
@@ -247,6 +300,11 @@ class ProcessResult(WorkspaceModel):
     stderr: Annotated[str, StringConstraints(max_length=8192)]
     stdout_truncated: bool
     stderr_truncated: bool
+    build_profile_id: RepoId | None = None
+    # Workspace content identity immediately before and after the command ran. A command that
+    # changes relevant content (before != after) is reported, not hidden.
+    content_before: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
+    content_after: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
 class CommitResult(WorkspaceModel):
@@ -256,7 +314,14 @@ class CommitResult(WorkspaceModel):
 
 
 WorkspaceData = Annotated[
-    WorkspaceInfo | LocalStatus | LocalDiff | PatchResult | ProcessResult | CommitResult,
+    WorkspaceInfo
+    | LocalStatus
+    | FileList
+    | FileContent
+    | LocalDiff
+    | PatchResult
+    | ProcessResult
+    | CommitResult,
     Field(discriminator="kind"),
 ]
 

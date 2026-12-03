@@ -11,6 +11,7 @@ from .fallback import (
     classify_model_failure,
     fallback_permitted,
 )
+from .harness import GovernedModelProvider
 from .models import (
     AccountingStatus,
     AdmissionDecision,
@@ -31,6 +32,7 @@ from .ports import GovernanceLedger
 from .service import ModelGovernanceService, period_key
 
 __all__ = [
+    "GovernedModelProvider",
     "COST_QUANTUM",
     "NEVER_FALLBACK",
     "AccountingStatus",
