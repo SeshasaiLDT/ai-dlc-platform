@@ -67,3 +67,23 @@ reject unknown fields.
 (`ApprovalRepository`, with the human-identity verifier), the same `contexts`, `authorization`,
 `InitiativeRegistry` and `AuditTrail` as the host, and, for Auto routing, a `DeterministicRouter`,
 the `AgentRegistry`, and optionally a `ClassifierFallback` over a governed model provider.
+
+## Full-stack composition and browser suite
+
+`tests/support/fullstack.py` composes the host, these console services, the orchestrator with the
+persisted task flow and two real hosted capability agents (Investigation, Change Impact) reached
+over the official A2A client. Doubles exist only for identity (a token table), DynamoDB/S3
+(in-process), the model provider, the routing classifier's model call and the connector data.
+`scripts/fullstack_server.py` serves it on loopback for the UI's Playwright suite
+(`npm run test:fullstack` in `ai-dlc-ui`, documented in that repository's
+`docs/full-stack-e2e.md`); `tests/test_fullstack_world.py` drives the same composition over HTTP
+without a browser.
+
+Building it found one platform defect, fixed here: the capability host answered `SendMessage` with
+a bare `Task`, which the official SDK client (the orchestrator's) cannot parse. It now answers the
+protocol's `SendMessageResponse` envelope; `CancelTask` still answers a bare `Task`.
+
+Remaining dependencies for a deployment: a durable `MembershipAdminRepository` (only the in-memory
+one exists), a rollback operation if the UI should offer one, per-revision profile content in
+`initiative.revisions`, a planner that produces multi-step plans from free text, and a diff
+artifact on approvals.

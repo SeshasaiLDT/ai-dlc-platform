@@ -112,6 +112,7 @@ class ModelEdge:
     def __init__(self) -> None:
         self.queues: dict[str, list] = {}
         self.calls: list[str] = []
+        self.seen: dict[tuple[str, str], int] = {}
 
     @staticmethod
     def capability_of(request) -> str:
@@ -130,16 +131,17 @@ class ModelEdge:
         if queue:
             reply = queue.pop(0)
         else:
-            reply = self.default(capability, request)
+            key = (capability, context.request_id)
+            self.seen[key] = self.seen.get(key, 0) + 1
+            reply = self.default(capability, request, first=self.seen[key] % 2 == 1)
         if isinstance(reply, dict) and "fail" in reply:
             raise RuntimeError(reply["fail"])
         return result(context, output={"text": reply})
 
     @staticmethod
-    def default(capability: str, request) -> str:
-        prompt = json.dumps(request.input, default=str)
-        searched = "Confirmations call the email provider" in prompt
-        if not searched:
+    def default(capability: str, request, *, first: bool) -> str:
+        # One evidence search, then the answer that cites it.
+        if first:
             return tool_step("knowledge_search", source="architecture", query="confirmation")
         if capability == "change_impact":
             dimensions = (
@@ -158,7 +160,8 @@ class ModelEdge:
                         "dimension": "application",
                         "subject": "booking confirmation",
                         "support": "supported",
-                        "description": "Confirmation sending depends on the email provider.",
+                        "assessment": "Confirmation sending depends on the email provider.",
+                        "severity": "medium",
                         "evidence_ids": ["ev-1"],
                     }
                 ],
