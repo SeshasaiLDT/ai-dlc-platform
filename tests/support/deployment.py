@@ -372,17 +372,25 @@ class StagingWorld:
             self.platform, client_factory=self.client, probe=lambda c: self.health[c]
         )
         self.detached: list[dict] = []
-        self.adapter = LambdaAdapter(
-            self.app, detach=self.detached.append if detach else None, detached=DETACHED
+        self._detach = detach
+        self.adapter = self.environment(self.app)
+
+    def environment(self, app=None) -> LambdaAdapter:
+        """Another Lambda execution environment: a cold start over the same durable state."""
+        app = app or build_control_plane(
+            self.platform, client_factory=self.client, probe=lambda c: self.health[c]
+        )
+        return LambdaAdapter(
+            app, detach=self.detached.append if self._detach else None, detached=DETACHED
         )
 
     def client(self, card):
         http = httpx.AsyncClient(transport=self.dispatch)
         return ClientFactory(ClientConfig(httpx_client=http, streaming=False)).create(card)
 
-    def call(self, operation, request, *, subject="dana", token=None):
+    def call(self, operation, request, *, subject="dana", token=None, adapter=None):
         token = token if token is not None else self.identity.token(subject)
-        response = self.adapter(api_event(operation, request, token))
+        response = (adapter or self.adapter)(api_event(operation, request, token))
         return response["statusCode"], json.loads(response["body"])
 
     def run_detached(self) -> int:
