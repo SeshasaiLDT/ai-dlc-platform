@@ -18,3 +18,10 @@ cdk.out/
 .terraform/
 terraform.tfstate*
 *.log
+*.tfvars
+!*.tfvars.example
+*.tfplan
+.terraform.lock.hcl.bak
+backend_override.tf
+.build-*.json
+.seed-*.json

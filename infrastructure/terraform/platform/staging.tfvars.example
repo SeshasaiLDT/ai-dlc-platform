@@ -1,0 +1,35 @@
+# Copy to staging.tfvars (ignored by git) and fill in. Nothing here is a secret, but account
+# identifiers and hostnames stay out of this public repository.
+
+account_id  = "REPLACE-WITH-12-DIGIT-ACCOUNT-ID"
+region      = "REPLACE-WITH-REGION"
+environment = "staging"
+
+# Sign-in. Cognito for prototype staging; set create_cognito = false and the four oidc_*
+# variables when an approved provider is available.
+create_cognito        = true
+cognito_domain_prefix = "REPLACE-WITH-UNIQUE-PREFIX"
+
+# Optional custom hostname. The DNS record itself is created by whoever owns the zone.
+# hostname            = "console.staging.example.org"
+# acm_certificate_arn = "REPLACE-WITH-US-EAST-1-CERTIFICATE-ARN"
+
+# Bedrock models the seed's model deployments name (foundation models and inference profiles).
+model_resource_arns = [
+  # "arn:aws:bedrock:REGION::foundation-model/MODEL-ID",
+  # "arn:aws:bedrock:REGION:ACCOUNT:inference-profile/PROFILE-ID",
+]
+
+# Connection aliases, by Resource Binding type. Must match the seed's bindings.
+connection_secrets = {
+  knowledge = ["shared-vector"]
+}
+artifact_bucket_aliases = ["artifacts"]
+
+# alarm_email = "REPLACE-WITH-ON-CALL-ADDRESS"
+
+# Set by scripts/deploy/deploy.sh from the published build; do not edit by hand.
+# build_id                   = "<full commit SHA>"
+# control_plane_image_digest = "sha256:..."
+# agent_image_digest         = "sha256:..."
+# seed_file                  = "<path to rendered seed>"
