@@ -166,5 +166,22 @@ redaction policy, and the storage controls a deployment still has to provide.
 
 [Knowledge topology](docs/architecture/knowledge-topology.md) is the design for
 pgvector layouts behind Resource Bindings, the chunk metadata model and the
-retrieval port. It is a design with a tested logical contract; no PostgreSQL
-adapter or instance exists.
+retrieval port. The pgvector adapter (`ai_dlc.adapters.knowledge`) implements
+the port and is tested against a database double; no instance has been
+provisioned and no ingestion pipeline exists.
+
+## Security, quality and operations
+
+Epic AIDLC-11. Nothing described here has been applied to an AWS account; see
+[acceptance tracking](docs/operations/acceptance-tracking.md) for what is met,
+what is shown only over local doubles, and which live checks remain.
+
+- [Threat model](docs/security/threat-model.md), [secrets and credentials](docs/security/secrets-and-credentials.md)
+  and [prompt and tool injection defenses](docs/security/prompt-injection-defenses.md).
+- Staging infrastructure as Terraform in `infrastructure/terraform/platform`, wrapping the
+  existing CloudFormation templates; images in `infrastructure/images`; the composition
+  that runs on AWS in `src/ai_dlc/deployment`.
+- [Staging deployment, smoke test and rollback](docs/operations/staging-deployment.md) and
+  [runbooks](docs/operations/runbooks.md).
+- [Quality gates](docs/testing/quality-gates.md) and
+  [performance and resilience](docs/testing/performance-and-resilience.md).
