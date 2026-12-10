@@ -11,8 +11,9 @@ AGENT_IMAGE="$1"; CONTROL_IMAGE="$2"
 WORK="$(mktemp -d)"; chmod 755 "$WORK"
 trap 'docker rm -f aidlc-smoke-agent aidlc-smoke-control >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 
-PYTHONPATH="$ROOT/src" python3 -m ai_dlc.deployment.seed \
-  "$ROOT/configs/deployments/staging.example.yaml" > "$WORK/seed.json"
+# Rendered by the image itself, so the host needs no Python packages.
+docker run --rm -v "$ROOT/configs:/configs:ro" "$AGENT_IMAGE" \
+  python -m ai_dlc.deployment.seed /configs/deployments/staging.example.yaml > "$WORK/seed.json"
 chmod 644 "$WORK/seed.json"
 cat > "$WORK/common.env" <<'ENV'
 AIDLC_DEPLOY_ENVIRONMENT=staging
