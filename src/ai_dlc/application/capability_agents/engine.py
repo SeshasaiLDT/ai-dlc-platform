@@ -476,7 +476,12 @@ class BoundedEngine:
         )
         segments = [
             ContextSegment("system", ContextCategory.SYSTEM_INSTRUCTIONS, system),
-            ContextSegment("task", ContextCategory.TASK_INSTRUCTIONS, spec.task_text),
+            # The task is the requester's own words (and may quote a ticket or a document).
+            # It is their instruction to the agent, but it must not be able to close this
+            # segment and open another that reads as the platform's policy.
+            ContextSegment(
+                "task", ContextCategory.TASK_INSTRUCTIONS, spec.task_text.replace("<<", "<\u200b<")
+            ),
         ]
         for evidence_id, text in observations:
             segments.append(
