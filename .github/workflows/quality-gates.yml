@@ -1,0 +1,182 @@
+name: Quality gates
+
+# Every job here is required for promotion. The final `gate` job succeeds only when all of
+# them did; the staging deployment workflow refuses a commit whose `gate` did not pass.
+# The existing "Python checks" workflow (lint, format, full suite) is kept unchanged.
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: Contract and integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[dev]'
+      - name: Cross-integration contracts
+        run: pytest -q -m contract
+      - name: Deployment composition over local doubles
+        run: >
+          pytest -q tests/test_deployment_composition.py tests/test_deployment_infrastructure.py
+          tests/test_oidc_authentication.py tests/test_pgvector_adapter.py
+          tests/test_bedrock_provider.py tests/test_fullstack_world.py
+
+  security:
+    name: Security regressions and dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[dev]' pip-audit
+      - name: Security regression suite
+        run: pytest -q tests/security
+      - name: Known vulnerabilities in the dependencies the images ship
+        run: |
+          python -m venv /tmp/shipped
+          /tmp/shipped/bin/pip install --quiet '.[runtime,aws]'
+          /tmp/shipped/bin/pip freeze --exclude ai-dlc-platform > /tmp/shipped.txt
+          pip-audit -r /tmp/shipped.txt --no-deps --disable-pip --progress-spinner off
+
+  evaluation:
+    name: Capability evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[dev]'
+      - name: Evaluation datasets, repeated for stability
+        run: python -m ai_dlc.evaluation --repeat 2 --output evaluation-report.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: evaluation-report
+          path: evaluation-report.json
+
+  performance:
+    name: Load and resilience (local doubles)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[dev]'
+      - name: Workloads against the local objectives
+        run: PYTHONPATH=src:tests python -m performance --output performance-local.json 2>/dev/null
+      - name: Resilience assertions
+        run: pytest -q tests/performance
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: performance-local
+          path: performance-local.json
+
+  sdk:
+    name: Agent harness SDK package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[dev]'
+      - name: Build the SDK wheel and sdist
+        run: python sdk/agent-harness/build_sdk.py --out dist/sdk
+      - name: SDK and agent contract tests
+        run: >
+          pytest -q tests/test_sdk_package.py tests/test_agent_harness_contracts.py
+          tests/test_capability_contracts.py tests/test_reference_agent.py
+
+  infrastructure:
+    name: Infrastructure validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[dev]'
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: Terraform format
+        run: terraform -chdir=infrastructure/terraform/platform fmt -check -diff
+      - name: Terraform validate (no backend, no credentials)
+        run: |
+          terraform -chdir=infrastructure/terraform/platform init -backend=false -input=false -lockfile=readonly
+          terraform -chdir=infrastructure/terraform/platform validate
+      - name: Generated CloudFormation templates match their sources
+        run: |
+          for stack in agentcore dynamodb observability; do
+            PYTHONPATH=src python "infrastructure/$stack/generate.py"
+          done
+          git diff --exit-code -- infrastructure
+      - name: Example seed and deploy script
+        run: |
+          python -m ai_dlc.deployment.seed configs/deployments/staging.example.yaml > /dev/null
+          bash -n scripts/deploy/platform.sh
+          shellcheck -S warning scripts/deploy/platform.sh
+
+  images:
+    name: Container images build and start
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build both images for linux/arm64
+        run: |
+          docker build --build-arg BUILD_ID=${{ github.sha }} -f infrastructure/images/agent.Dockerfile -t aidlc-agent:ci .
+          docker build --build-arg BUILD_ID=${{ github.sha }} -f infrastructure/images/control-plane.Dockerfile -t aidlc-control-plane:ci .
+      - name: Start them without AWS and check the hosting contracts
+        run: bash scripts/ci/image-smoke.sh aidlc-agent:ci aidlc-control-plane:ci
+
+  gate:
+    name: gate
+    if: always()
+    needs: [contract, security, evaluation, performance, sdk, infrastructure, images]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every required gate passed
+        run: |
+          echo '${{ toJSON(needs) }}' | python3 -c '
+          import json, sys
+          needs = json.load(sys.stdin)
+          failed = sorted(name for name, job in needs.items() if job["result"] != "success")
+          print("failed or skipped:", ", ".join(failed) or "none")
+          sys.exit(1 if failed else 0)'

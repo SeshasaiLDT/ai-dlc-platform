@@ -25,3 +25,5 @@ terraform.tfstate*
 backend_override.tf
 .build-*.json
 .seed-*.json
+configs/deployments/*.yaml
+!configs/deployments/*.example.yaml
