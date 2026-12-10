@@ -1,7 +1,7 @@
 """Knowledge Service: resolve Resource Bindings, then query (AIDLC-101).
 
-This is the retrieval port and the isolation rules around it. There is no PostgreSQL
-adapter in this repository yet; `VectorSearch` is the seam one will implement.
+This is the retrieval port and the isolation rules around it. `VectorSearch` is the seam;
+`ai_dlc.adapters.knowledge.PgVectorSearch` implements it for PostgreSQL with pgvector.
 """
 
 from dataclasses import dataclass

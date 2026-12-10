@@ -1,8 +1,10 @@
 # Knowledge topology and retrieval metadata (AIDLC-101)
 
-Status: **design**. No PostgreSQL instance, schema, index or ingestion pipeline
-exists. What is implemented is the logical retrieval contract and its isolation
-rules (`ai_dlc.application.knowledge`), tested against a fake vector store.
+Status: **design, with a retrieval adapter**. The logical retrieval contract and its
+isolation rules (`ai_dlc.application.knowledge`) and a pgvector adapter
+(`ai_dlc.adapters.knowledge`, schema in `infrastructure/database/knowledge.sql`) are
+implemented and tested against doubles. No PostgreSQL instance has been provisioned and no
+ingestion pipeline exists.
 
 ## Boundary
 

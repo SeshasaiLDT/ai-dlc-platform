@@ -1,0 +1,290 @@
+{
+  "doubles": "DynamoDB, S3, Secrets Manager, Bedrock (model and embeddings), PostgreSQL and the network between components are in-process stand-ins",
+  "generated_at": "2026-12-10T18:15:01+00:00",
+  "measured_on": {
+    "machine": "arm64",
+    "python": "3.12.13"
+  },
+  "objectives": [
+    {
+      "measure": "p95_ms",
+      "met": true,
+      "objective": "api_read",
+      "observed": 0.64,
+      "threshold": 100
+    },
+    {
+      "measure": "error_rate",
+      "met": true,
+      "objective": "api_read",
+      "observed": 0.0,
+      "threshold": 0
+    },
+    {
+      "measure": "p95_ms",
+      "met": true,
+      "objective": "api_accept",
+      "observed": 0.69,
+      "threshold": 150
+    },
+    {
+      "measure": "error_rate",
+      "met": true,
+      "objective": "api_accept",
+      "observed": 0.0,
+      "threshold": 0
+    },
+    {
+      "measure": "p95_ms",
+      "met": true,
+      "objective": "task_completion",
+      "observed": 16.91,
+      "threshold": 1000
+    },
+    {
+      "measure": "success_rate",
+      "met": true,
+      "objective": "task_completion",
+      "observed": 1.0,
+      "threshold": 1
+    },
+    {
+      "measure": "success_rate",
+      "met": true,
+      "objective": "concurrency",
+      "observed": 1.0,
+      "threshold": 1
+    },
+    {
+      "measure": "cross_task_leaks",
+      "met": true,
+      "objective": "concurrency",
+      "observed": 0,
+      "threshold": 0
+    },
+    {
+      "measure": "unaffected_success_rate",
+      "met": true,
+      "objective": "agent_failure_isolation",
+      "observed": 1.0,
+      "threshold": 1
+    },
+    {
+      "measure": "affected_reported_failed",
+      "met": true,
+      "objective": "agent_failure_isolation",
+      "observed": 1.0,
+      "threshold": 1
+    },
+    {
+      "measure": "read_p95_ms",
+      "met": true,
+      "objective": "dependency_slowdown",
+      "observed": 31.94,
+      "threshold": 250
+    },
+    {
+      "measure": "success_rate",
+      "met": true,
+      "objective": "dependency_slowdown",
+      "observed": 1.0,
+      "threshold": 1
+    },
+    {
+      "measure": "max_task_ms",
+      "met": true,
+      "objective": "dependency_outage",
+      "observed": 235.05,
+      "threshold": 5000
+    },
+    {
+      "measure": "false_success",
+      "met": true,
+      "objective": "dependency_outage",
+      "observed": 0,
+      "threshold": 0
+    },
+    {
+      "measure": "recovers",
+      "met": true,
+      "objective": "dependency_outage",
+      "observed": 1,
+      "threshold": 1
+    },
+    {
+      "measure": "lost_tasks",
+      "met": true,
+      "objective": "persistence",
+      "observed": 0,
+      "threshold": 0
+    },
+    {
+      "measure": "model_calls_after_cancel",
+      "met": true,
+      "objective": "cancellation",
+      "observed": 0,
+      "threshold": 0
+    },
+    {
+      "measure": "cancel_p95_ms",
+      "met": true,
+      "objective": "cancellation",
+      "observed": 2.29,
+      "threshold": 150
+    },
+    {
+      "measure": "repeated_steps",
+      "met": true,
+      "objective": "resume",
+      "observed": 0,
+      "threshold": 0
+    },
+    {
+      "measure": "uncertain_redispatched",
+      "met": true,
+      "objective": "resume",
+      "observed": 0,
+      "threshold": 0
+    }
+  ],
+  "results": {
+    "agent_failure_isolation": {
+      "affected_false_success": 0,
+      "affected_reported_failed": 1.0,
+      "unaffected_success_rate": 1.0
+    },
+    "all_agent_hosts": {
+      "change_impact": {
+        "evidence_items": 1,
+        "ms": 15.28,
+        "step": "succeeded",
+        "task": "completed"
+      },
+      "code_analysis": {
+        "evidence_items": 1,
+        "ms": 23.82,
+        "step": "succeeded",
+        "task": "completed"
+      },
+      "implementation": {
+        "evidence_items": 0,
+        "ms": 7.85,
+        "step": "failed",
+        "task": "failed"
+      },
+      "investigation": {
+        "evidence_items": 1,
+        "ms": 15.44,
+        "step": "succeeded",
+        "task": "completed"
+      },
+      "verification": {
+        "evidence_items": 0,
+        "ms": 7.97,
+        "step": "failed",
+        "task": "failed"
+      }
+    },
+    "api_accept": {
+      "count": 30,
+      "error_rate": 0.0,
+      "max_ms": 0.85,
+      "mean_ms": 0.68,
+      "model_calls_before_hand_off": 0,
+      "p50_ms": 0.67,
+      "p95_ms": 0.69
+    },
+    "api_read": {
+      "count": 200,
+      "error_rate": 0.0,
+      "max_ms": 0.71,
+      "mean_ms": 0.54,
+      "p50_ms": 0.63,
+      "p95_ms": 0.64
+    },
+    "cancellation": {
+      "cancel_p95_ms": 2.29,
+      "cancelled": 1.0,
+      "model_calls_after_cancel": 0,
+      "still_cancelled_after_drive": 1.0
+    },
+    "concurrency": {
+      "cross_task_leaks": 0,
+      "elapsed_ms": 313.86,
+      "environments": 4,
+      "success_rate": 1.0,
+      "tasks": 24,
+      "tasks_per_second": 76.5
+    },
+    "dependency_outage": {
+      "after_database_recovers": {
+        "evidence": 1,
+        "step": "succeeded",
+        "task": "completed"
+      },
+      "after_model_recovers": {
+        "evidence": 1,
+        "step": "succeeded",
+        "task": "completed"
+      },
+      "after_secret_restored": {
+        "evidence": 1,
+        "step": "succeeded",
+        "task": "completed"
+      },
+      "database_outage": {
+        "evidence": 0,
+        "step": "failed",
+        "task": "failed"
+      },
+      "false_success": 0,
+      "max_task_ms": 235.05,
+      "model_outage": {
+        "evidence": 0,
+        "step": "failed",
+        "task": "failed"
+      },
+      "recovers": 1,
+      "secret_denied": {
+        "evidence": 0,
+        "step": "failed",
+        "task": "failed"
+      }
+    },
+    "dependency_slowdown": {
+      "drive_elapsed_ms": 732.5,
+      "injected_delay_ms": 150.0,
+      "read_p95_ms": 31.94,
+      "reads_during_drive": 110,
+      "success_rate": 1.0
+    },
+    "persistence": {
+      "admitted": 6,
+      "lost_tasks": 0,
+      "visible_after_restart": 6
+    },
+    "resume": {
+      "clean_stop_states": [
+        "succeeded",
+        "failed"
+      ],
+      "first_step_model_calls": 2,
+      "lost_environment_states": [
+        "succeeded",
+        "uncertain"
+      ],
+      "repeated_steps": 0,
+      "state_after_resume_of_uncertain": "waiting",
+      "uncertain_redispatched": 0
+    },
+    "task_completion": {
+      "count": 30,
+      "max_ms": 32.81,
+      "mean_ms": 15.01,
+      "p50_ms": 14.3,
+      "p95_ms": 16.91,
+      "success_rate": 1.0
+    }
+  },
+  "target": "local"
+}

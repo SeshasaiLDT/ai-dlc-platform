@@ -1,0 +1,116 @@
+# Example deployment seed for a staging environment (AIDLC-88).
+#
+# This file is trusted configuration, reviewed like code. It holds identifiers and aliases only:
+# no endpoint, ARN, account ID, token or password. Validate and render it with
+#
+#   PYTHONPATH=src python -m ai_dlc.deployment.seed configs/deployments/staging.example.yaml
+#
+# Copy it, replace every REPLACE-* value, and pass the copy to the staging stack as `seed_file`.
+# Subjects are the `sub` claim of the identity provider's tokens (for Cognito: the user's UUID).
+
+initiative_files:
+  - ../initiatives/examples/travel-platform.yaml
+
+role_grants:
+  - role: developer
+    capabilities: [investigation, change_impact, code_analysis, implementation, verification]
+    tool_permissions: [knowledge.read, artifact.read, artifact.write]
+  - role: reviewer
+    tool_permissions: [artifact.read]
+  - role: viewer
+    tool_permissions: [artifact.read]
+
+memberships:
+  - subject_id: REPLACE-WITH-SUBJECT-OF-A-STAGING-DEVELOPER
+    initiative_id: travel-platform
+    roles: [developer]
+  - subject_id: REPLACE-WITH-SUBJECT-OF-A-STAGING-VIEWER
+    initiative_id: travel-platform
+    roles: [viewer]
+
+# Logical resource -> physical routing for this environment. `connection_alias` names a secret
+# (<prefix>/<environment>/connections/knowledge/<alias>); the secret holds the endpoint and login.
+resource_bindings:
+  - initiative_id: travel-platform
+    resource_type: knowledge
+    logical_resource_id: architecture
+    details:
+      connection_alias: shared-vector
+      table: chunks
+      namespace: knowledge
+      isolation: filtered_shared_location
+      mandatory_filters:
+        - {field: initiative_id, value: travel-platform}
+  - initiative_id: travel-platform
+    resource_type: knowledge
+    logical_resource_id: codebase
+    details:
+      connection_alias: shared-vector
+      table: chunks
+      namespace: knowledge
+      isolation: filtered_shared_location
+      mandatory_filters:
+        - {field: initiative_id, value: travel-platform}
+  - initiative_id: travel-platform
+    resource_type: artifact_store
+    logical_resource_id: artifacts
+    details:
+      bucket_alias: artifacts
+      prefix: travel-platform
+
+# Model deployments the governance layer may route to. `model_identifier` (or
+# `inference_profile_id`) is the Amazon Bedrock model or inference profile ID enabled in the
+# target account and region. Prices feed budget admission; set them from your agreement.
+model_deployments:
+  - deployment_id: primary-reasoning
+    provider_id: bedrock
+    model_identifier: REPLACE-WITH-BEDROCK-MODEL-ID
+    model_family: replace-with-model-family
+    region: us-east-1
+    deployment_type: managed_service
+    capabilities:
+      structured_output: true
+      tool_calling: true
+      reasoning: 3
+      input_modalities: [text]
+    context: {max_context_tokens: 200000, max_output_tokens: 32000}
+    latency: {typical_latency_ms: 4000, performance_class: balanced}
+    pricing: {input_cost_per_million_tokens: "3", output_cost_per_million_tokens: "15"}
+    governance:
+      supported_classifications: [public, internal]
+      eligible_roles: [routing, standard_reasoning, deep_reasoning]
+  # A reviewer must be a different deployment from the generator, and, where the initiative's
+  # review policy requires it, a different provider or model family.
+  - deployment_id: independent-review
+    provider_id: bedrock
+    model_identifier: REPLACE-WITH-SECOND-BEDROCK-MODEL-ID
+    model_family: replace-with-second-model-family
+    region: us-east-1
+    deployment_type: managed_service
+    capabilities:
+      structured_output: true
+      reasoning: 3
+      input_modalities: [text]
+    context: {max_context_tokens: 200000, max_output_tokens: 32000}
+    latency: {typical_latency_ms: 6000, performance_class: relaxed}
+    pricing: {input_cost_per_million_tokens: "3", output_cost_per_million_tokens: "15"}
+    governance:
+      supported_classifications: [public, internal]
+      eligible_roles: [independent_reviewer]
+
+capability_settings:
+  - initiative_id: travel-platform
+    environment_class: non_production
+    data_classification: internal
+    capabilities:
+      investigation:
+        limits: {max_reasoning_steps: 8, max_tool_calls: 12, max_repair_attempts: 2}
+      change_impact:
+        limits: {max_reasoning_steps: 10, max_tool_calls: 16, max_repair_attempts: 2}
+      code_analysis:
+        limits: {max_reasoning_steps: 12, max_tool_calls: 30, max_repair_attempts: 2}
+      implementation:
+        limits: {max_reasoning_steps: 12, max_tool_calls: 20, max_repair_attempts: 2, max_review_rounds: 2}
+        require_approved_design: true
+      verification:
+        limits: {max_reasoning_steps: 8, max_tool_calls: 12, max_repair_attempts: 2, max_review_rounds: 2}

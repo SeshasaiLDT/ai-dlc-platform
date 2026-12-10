@@ -1,0 +1,57 @@
+# Service-level objectives for the AI-DLC platform, and the budgets the repeatable workloads
+# in tests/performance check them against.
+#
+# status: proposed. The staging objectives are engineering proposals; they are not agreed until
+# the platform owner accepts them (see docs/operations/acceptance-tracking.md, decision D-6).
+#
+# Two different things are measured and must not be confused:
+#   local    the whole composition in one process over SDK doubles. No network, no model, no
+#            AWS. It measures the platform's own overhead and its failure behaviour, and is a
+#            regression budget that runs in CI.
+#   staging  the deployed environment. Latency there is dominated by the model, AgentCore cold
+#            starts and the network. No staging result exists until an authorized run.
+version: 1
+
+objectives:
+  api_read:
+    description: Console reads (initiative.list, task.status) through the API adapter.
+    local: {p95_ms: 100, error_rate: 0}
+    staging: {p95_ms: 800, p99_ms: 2000, error_rate: 0.001}
+  api_accept:
+    description: task.resume acknowledges and hands the drive off; it never waits for agents.
+    local: {p95_ms: 150, error_rate: 0}
+    staging: {p95_ms: 1500, error_rate: 0.001}
+  task_completion:
+    description: One-step task from resume to completed, platform overhead plus agent loop.
+    local: {p95_ms: 1000, success_rate: 1}
+    # Model latency dominates: two model turns and one retrieval per investigation step.
+    staging: {p95_ms: 90000, success_rate: 0.98}
+  concurrency:
+    description: Tasks driven at once from separate execution environments.
+    local: {tasks: 24, environments: 4, success_rate: 1, cross_task_leaks: 0}
+    staging: {tasks: 20, success_rate: 0.98, cross_task_leaks: 0}
+  agent_failure_isolation:
+    description: One capability's agent failing does not affect tasks for another.
+    local: {unaffected_success_rate: 1, affected_reported_failed: 1}
+    staging: {unaffected_success_rate: 0.98, affected_reported_failed: 1}
+  dependency_slowdown:
+    description: A slow model slows agent work only; reads stay within the read objective.
+    # Reads share one interpreter with the drives here, so the local budget is looser.
+    local: {injected_delay_ms: 150, read_p95_ms: 250, success_rate: 1}
+    staging: {read_p95_ms: 800}
+  dependency_outage:
+    description: Model, database or secret store outage is reported, bounded, and recoverable.
+    local: {max_task_ms: 5000, false_success: 0, recovers: 1}
+    staging: {false_success: 0, recovers: 1}
+  persistence:
+    description: Admitted work survives the loss of every execution environment.
+    local: {lost_tasks: 0}
+    staging: {lost_tasks: 0}
+  cancellation:
+    description: A cancelled task does no further agent work.
+    local: {model_calls_after_cancel: 0, cancel_p95_ms: 150}
+    staging: {model_calls_after_cancel: 0, cancel_p95_ms: 1500}
+  resume:
+    description: A stopped plan resumes without repeating finished or uncertain steps.
+    local: {repeated_steps: 0, uncertain_redispatched: 0}
+    staging: {repeated_steps: 0, uncertain_redispatched: 0}
