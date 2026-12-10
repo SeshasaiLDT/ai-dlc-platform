@@ -1,7 +1,9 @@
 """ASGI receiving boundary for one hosted capability agent (AgentCore convention).
 
 ``GET /ping`` answers health. ``POST /a2a`` accepts one A2A 1.0 JSON-RPC ``SendMessage`` and
-returns the terminal task. A bearer credential is authenticated *here*, before anything is parsed;
+returns the terminal task. ``GET /.well-known/agent-card.json`` returns the public Agent Card
+when one is supplied (AgentCore's A2A contract requires it; the endpoint path is ``/`` there).
+A bearer credential is authenticated *here*, before anything is parsed;
 the resulting principal travels only in the SDK's server call context state, which no message
 field can set. Callers learn nothing beyond a stable error code.
 
@@ -47,8 +49,11 @@ class CapabilityHostApp:
         tasks: TaskStore,
         *,
         endpoint_path: str = "/a2a",
+        agent_card: dict[str, Any] | None = None,
     ) -> None:
         self._handler, self._authenticate, self._path = handler, authenticate, endpoint_path
+        # Public by design: name, description, version and endpoint. Nothing initiative-specific.
+        self._card = agent_card
         self._preflight, self._authorize_task, self._tasks = preflight, authorize_task, tasks
 
     async def __call__(self, scope: dict[str, Any], receive, send) -> None:
@@ -56,6 +61,12 @@ class CapabilityHostApp:
             return
         if scope["path"] == "/ping" and scope["method"] == "GET":
             status, body = 200, {"status": "Healthy"}
+        elif (
+            scope["path"] == "/.well-known/agent-card.json"
+            and scope["method"] == "GET"
+            and self._card is not None
+        ):
+            status, body = 200, self._card
         elif scope["path"] == self._path and scope["method"] == "POST":
             status, body = await self._invoke(scope, receive)
         else:

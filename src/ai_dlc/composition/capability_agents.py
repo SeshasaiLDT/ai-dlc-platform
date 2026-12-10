@@ -110,6 +110,8 @@ class CapabilityHostConfig(ContractModel):
     resource_environment: str = Field(min_length=1, max_length=64)
     agent_version: str = Field(default="1.0.0", min_length=1, max_length=32)
     bind_host: str = "127.0.0.1"
+    # Path of the A2A JSON-RPC endpoint. AgentCore's A2A contract serves it at "/" on port 9000.
+    endpoint_path: str = Field(default="/a2a", pattern=r"^/[A-Za-z0-9/_-]{0,63}$")
     bind_port: int = Field(default=8080, ge=1, le=65535)
     # Hard ceiling for one invocation; a caller's deadline can only shorten it.
     max_invocation_seconds: float = Field(default=900.0, gt=0, le=3600)
@@ -140,6 +142,7 @@ _ENV_FIELDS = {
     "RESOURCE_ENVIRONMENT": "resource_environment",
     "AGENT_VERSION": "agent_version",
     "BIND_HOST": "bind_host",
+    "ENDPOINT_PATH": "endpoint_path",
     "BIND_PORT": "bind_port",
     "MAX_INVOCATION_SECONDS": "max_invocation_seconds",
     "IO_TIMEOUT_SECONDS": "io_timeout_seconds",
@@ -404,6 +407,8 @@ class CapabilityHost:
             self.resolver.preflight,
             self.resolver.authorize_task,
             self.tasks,
+            endpoint_path=config.endpoint_path,
+            agent_card=json_format.MessageToDict(self.card),
         )
 
     # -- wiring ----------------------------------------------------------------------------
