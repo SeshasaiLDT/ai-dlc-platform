@@ -122,3 +122,89 @@ resource "aws_cloudwatch_metric_alarm" "database_capacity" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alarms.arn]
 }
+
+# -- AWS control-plane audit ---------------------------------------------------------------------
+#
+# Who changed the infrastructure and who read a secret. The application's own audit trail
+# (user -> initiative -> task -> agent -> tool -> artifact) is separate and lives in DynamoDB.
+
+data "aws_iam_policy_document" "audit_bucket" {
+  statement {
+    sid       = "CloudTrailAclCheck"
+    actions   = ["s3:GetBucketAcl"]
+    resources = [aws_s3_bucket.this["audit"].arn]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudtrail.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceArn"
+      values   = [local.trail_arn]
+    }
+  }
+
+  statement {
+    sid       = "CloudTrailWrite"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.this["audit"].arn}/AWSLogs/${var.account_id}/*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudtrail.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceArn"
+      values   = [local.trail_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "s3:x-amz-acl"
+      values   = ["bucket-owner-full-control"]
+    }
+  }
+
+  statement {
+    sid       = "DenyInsecureTransport"
+    effect    = "Deny"
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.this["audit"].arn, "${aws_s3_bucket.this["audit"].arn}/*"]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+locals {
+  trail_name = "${local.name}-audit"
+  trail_arn  = "arn:${local.partition}:cloudtrail:${var.region}:${var.account_id}:trail/${local.trail_name}"
+}
+
+resource "aws_s3_bucket_policy" "audit" {
+  bucket     = aws_s3_bucket.this["audit"].id
+  policy     = data.aws_iam_policy_document.audit_bucket.json
+  depends_on = [aws_s3_bucket_public_access_block.this]
+}
+
+resource "aws_cloudtrail" "audit" {
+  count                         = var.create_cloudtrail ? 1 : 0
+  name                          = local.trail_name
+  s3_bucket_name                = aws_s3_bucket.this["audit"].id
+  include_global_service_events = true
+  is_multi_region_trail         = false
+  enable_log_file_validation    = true
+  depends_on                    = [aws_s3_bucket_policy.audit]
+}

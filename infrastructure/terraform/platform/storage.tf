@@ -17,11 +17,15 @@ locals {
       ui      = "console build, served only through CloudFront"
       payload = "large operational-state payloads"
       config  = "trusted deployment seed"
+      audit   = "CloudTrail log files"
     },
     { for alias in var.artifact_bucket_aliases : "artifact-${alias}" => "artifact store '${alias}'" },
   )
-  # The console bucket is read by CloudFront, which cannot use this key without extra grants.
-  kms_buckets = { for key, value in local.buckets : key => value if key != "ui" }
+  # The console bucket is read by CloudFront and the audit bucket is written by CloudTrail;
+  # neither can use this key without extra grants, so both use S3-managed encryption and have
+  # their own bucket policies (edge.tf, observability.tf).
+  service_buckets = ["ui", "audit"]
+  kms_buckets     = { for key, value in local.buckets : key => value if !contains(local.service_buckets, key) }
 }
 
 resource "aws_s3_bucket" "this" {
@@ -71,8 +75,9 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "kms" {
   }
 }
 
-resource "aws_s3_bucket_server_side_encryption_configuration" "ui" {
-  bucket = aws_s3_bucket.this["ui"].id
+resource "aws_s3_bucket_server_side_encryption_configuration" "service" {
+  for_each = toset(local.service_buckets)
+  bucket   = aws_s3_bucket.this[each.key].id
 
   rule {
     apply_server_side_encryption_by_default {

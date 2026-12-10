@@ -251,6 +251,12 @@ variable "alarm_email" {
   default     = null
 }
 
+variable "create_cloudtrail" {
+  description = "Create a CloudTrail trail for this account's management events and reads of connection secrets. Set false when an organization trail already covers the account."
+  type        = bool
+  default     = true
+}
+
 variable "log_retention_days" {
   type    = number
   default = 30
