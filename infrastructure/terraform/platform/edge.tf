@@ -52,6 +52,26 @@ resource "aws_cloudfront_response_headers_policy" "console" {
   }
 }
 
+# Client-side routes: a console path that names no file is the single-page application. This
+# runs only on the console behaviour, so API answers (including 403 and 404) reach the browser
+# unchanged; a distribution-wide error page would replace them with HTML.
+resource "aws_cloudfront_function" "console_routes" {
+  name    = "${local.name}-console-routes"
+  runtime = "cloudfront-js-2.0"
+  comment = "Serve index.html for client-side routes"
+  publish = true
+  code    = <<-JS
+    function handler(event) {
+      var request = event.request;
+      var last = request.uri.substring(request.uri.lastIndexOf('/') + 1);
+      if (last.indexOf('.') === -1) {
+        request.uri = '/index.html';
+      }
+      return request;
+    }
+  JS
+}
+
 resource "aws_cloudfront_distribution" "console" {
   enabled             = true
   comment             = "AI-DLC console (${var.environment})"
@@ -89,6 +109,11 @@ resource "aws_cloudfront_distribution" "console" {
     compress                   = true
     cache_policy_id            = local.cache_optimized
     response_headers_policy_id = aws_cloudfront_response_headers_policy.console.id
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.console_routes.arn
+    }
   }
 
   # Never cached; the Authorization header is forwarded, the Host header is not.
@@ -105,21 +130,6 @@ resource "aws_cloudfront_distribution" "console" {
       origin_request_policy_id   = local.all_viewer_no_host
       response_headers_policy_id = aws_cloudfront_response_headers_policy.console.id
     }
-  }
-
-  # Client-side routes: a path with no object is the single-page application.
-  custom_error_response {
-    error_code            = 403
-    response_code         = 200
-    response_page_path    = "/index.html"
-    error_caching_min_ttl = 0
-  }
-
-  custom_error_response {
-    error_code            = 404
-    response_code         = 200
-    response_page_path    = "/index.html"
-    error_caching_min_ttl = 0
   }
 
   restrictions {

@@ -20,8 +20,9 @@ resource "aws_cloudformation_stack" "operational_state" {
 }
 
 resource "aws_sns_topic" "alarms" {
-  name              = "${local.name}-alarms"
-  kms_master_key_id = "alias/aws/sns"
+  name = "${local.name}-alarms"
+  # Not the AWS-managed SNS key: CloudWatch cannot use it, and alarms would be silent.
+  kms_master_key_id = aws_kms_key.data.arn
 }
 
 resource "aws_sns_topic_subscription" "alarm_email" {

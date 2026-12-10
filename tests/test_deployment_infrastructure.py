@@ -91,15 +91,31 @@ def test_only_agents_can_read_connection_secrets_and_only_under_their_environmen
     for name, text in TERRAFORM.items():
         if name != "agents.tf":
             assert "secretsmanager:Get" not in text, name
-    # No wildcard-resource statement grants data access.
+    # No wildcard-resource statement in an identity policy grants data access. Statements that
+    # name principals are resource policies, where "*" means the one resource they sit on.
     for document in re.findall(r"statement \{(.*?)\n  \}", ALL, re.S):
-        if 'resources = ["*"]' in document:
+        if 'resources = ["*"]' in document and "principals {" not in document:
             actions = set(re.findall(r'"([a-z0-9-]+:[A-Z][A-Za-z*]+)"', document))
             assert actions <= {
                 "ecr:GetAuthorizationToken", "cloudwatch:PutMetricData", "xray:PutTraceSegments",
                 "xray:PutTelemetryRecords", "xray:GetSamplingRules", "xray:GetSamplingTargets",
             }, actions  # fmt: skip
-    assert not re.search(r'"[a-z0-9-]+:\*"', ALL.replace('"s3:*"', ""))  # s3:* appears only in Deny
+    # s3:* appears only in Deny; kms:* only in the key policy's delegation to account IAM.
+    assert ALL.count('"kms:*"') == 1 and 'sid       = "AccountIamPolicies"' in ALL
+    assert not re.search(r'"[a-z0-9-]+:\*"', ALL.replace('"s3:*"', "").replace('"kms:*"', ""))
+
+
+def test_api_errors_are_not_replaced_by_the_console_page_and_alarms_can_be_delivered():
+    edge = TERRAFORM["edge.tf"]
+    # A distribution-wide error page would turn the API's 403 and 404 into 200 HTML.
+    assert "custom_error_response" not in edge
+    default = edge[edge.index("default_cache_behavior") : edge.index("ordered_cache_behavior")]
+    assert "aws_cloudfront_function.console_routes.arn" in default
+    api = edge[edge.index("ordered_cache_behavior") :]
+    assert "function_association" not in api
+    # CloudWatch cannot publish to a topic encrypted with the AWS-managed SNS key.
+    assert "alias/aws/sns" not in ALL
+    assert '"cloudwatch.amazonaws.com"' in TERRAFORM["storage.tf"]
 
 
 def test_terraform_wraps_each_existing_template_once_and_redefines_nothing():

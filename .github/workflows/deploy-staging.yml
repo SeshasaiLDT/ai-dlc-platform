@@ -1,8 +1,12 @@
 name: Deploy staging
 
-# Run by hand only. `plan` reads the account and uploads a plan for review; `apply` changes it
-# and additionally needs the `staging` environment's reviewers to approve the run. A build is
-# deployable only if its commit is on develop and passed every quality gate.
+# Run by hand only. `plan` reads the account and summarises the plan on the run page, naming
+# every resource it would destroy; `apply` changes the account and needs the `staging`
+# environment's reviewers to approve the run. Run `plan` first and review it: the same inputs
+# then produce the same plan under `apply`. A plan that destroys or replaces anything is applied
+# only with `allow_destroy`. The full plan text is not uploaded: the repository is public and a
+# plan names the account. A build is deployable only if its commit is on develop and passed
+# every required check.
 #
 # Prerequisites (repository settings; nothing is stored in the repository):
 #   environment `staging` with required reviewers
@@ -27,6 +31,11 @@ on:
         description: To apply, type the environment name (staging)
         required: false
         type: string
+      allow_destroy:
+        description: Apply even if the plan destroys or replaces resources
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -54,16 +63,26 @@ jobs:
           ref: ${{ inputs.build || 'develop' }}
           fetch-depth: 0
 
-      - name: The build is on develop and passed every quality gate
+      - name: Images are published only from a named build
+        if: inputs.action == 'images' && inputs.build == ''
+        run: |
+          echo "::error::name the develop commit to build images from"
+          exit 1
+
+      - name: The build is on develop and passed every required check
         if: inputs.build != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          echo "$BUILD" | grep -Eq '^[0-9a-f]{40}$'
           git merge-base --is-ancestor "$BUILD" origin/develop
-          conclusion="$(gh api "repos/${{ github.repository }}/commits/$BUILD/check-runs" \
-            --jq '[.check_runs[] | select(.name == "gate")] | sort_by(.completed_at) | last | .conclusion')"
-          echo "gate: $conclusion"
-          test "$conclusion" = "success"
+          # `gate` closes the quality-gates workflow; `test` is the full lint and test suite.
+          for check in gate test; do
+            conclusion="$(gh api --paginate "repos/${{ github.repository }}/commits/$BUILD/check-runs" \
+              --jq "[.check_runs[] | select(.name == \"$check\")] | sort_by(.completed_at) | last | .conclusion")"
+            echo "$check: $conclusion"
+            test "$conclusion" = "success"
+          done
 
       - uses: actions/setup-python@v7
         with:
@@ -100,12 +119,15 @@ jobs:
         run: |
           scripts/deploy/platform.sh init
           scripts/deploy/platform.sh plan $BUILD > "$RUNNER_TEMP/plan.txt"
-          grep -E '^(Plan:|No changes)' "$RUNNER_TEMP/plan.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Counts and the addresses of anything destroyed; addresses carry no account detail.
+          grep -E '^(Plan:|No changes|This plan DESTROYS|  [a-z_0-9.\["-]+\]?$)' "$RUNNER_TEMP/plan.txt" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Apply the plan above
         if: inputs.action == 'apply'
         env:
           CONFIRM: ${{ inputs.confirm }}
+          AIDLC_ALLOW_DESTROY: ${{ inputs.allow_destroy && '1' || '0' }}
         run: echo "$CONFIRM" | scripts/deploy/platform.sh apply
 
       - name: Smoke checks

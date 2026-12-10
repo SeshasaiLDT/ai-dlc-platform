@@ -94,6 +94,11 @@ scripts/deploy/platform.sh plan <full commit SHA>
 scripts/deploy/platform.sh apply
 ```
 
+**Always name the build once one is deployed.** A plan made without a build describes the
+foundation only, so on a running environment it would remove the control plane and every
+agent. `plan` lists anything it would destroy or replace, and `apply` refuses such a plan
+unless `AIDLC_ALLOW_DESTROY=1` is set (`allow_destroy` in the workflow).
+
 ## 7. Publish the console
 
 In `ai-dlc-ui`, at the `develop` commit that pins a compatible platform revision (`.platform-revision`):

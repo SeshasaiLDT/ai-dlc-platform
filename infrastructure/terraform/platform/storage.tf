@@ -4,6 +4,39 @@ resource "aws_kms_key" "data" {
   description             = "${local.name} data at rest: payloads, artifacts, configuration, secrets, database"
   enable_key_rotation     = true
   deletion_window_in_days = 30
+  policy                  = data.aws_iam_policy_document.data_key.json
+}
+
+# The account's own IAM policies decide who may use the key (the default key policy), plus
+# CloudWatch, which cannot publish an alarm to an encrypted topic without a grant here.
+data "aws_iam_policy_document" "data_key" {
+  statement {
+    sid       = "AccountIamPolicies"
+    actions   = ["kms:*"]
+    resources = ["*"]
+
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${local.partition}:iam::${var.account_id}:root"]
+    }
+  }
+
+  statement {
+    sid       = "AlarmNotifications"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey*"]
+    resources = ["*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
 }
 
 resource "aws_kms_alias" "data" {

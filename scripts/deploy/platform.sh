@@ -68,12 +68,34 @@ cmd_plan() {
   fi
   tf plan "${args[@]}"
   echo
+  local removed; removed="$(destroyed)"
+  if [ -n "$removed" ]; then
+    echo "This plan DESTROYS or REPLACES:"; echo "$removed" | sed 's/^/  /'
+    echo "apply will refuse it unless AIDLC_ALLOW_DESTROY=1 is set."
+    echo
+  fi
   echo "Plan written to $PLAN. Review it, then run: scripts/deploy/platform.sh apply"
+}
+
+# Addresses the saved plan deletes or replaces. Planning without a build on an environment that
+# already runs one would remove the control plane and every agent; nothing destructive is
+# applied unless the operator says so.
+destroyed() {
+  tf show -json "$PLAN" | python3 -c '
+import json, sys
+for change in json.load(sys.stdin).get("resource_changes", []):
+    if "delete" in change["change"]["actions"]:
+        print(change["address"])'
 }
 
 cmd_apply() {
   context
   [ -f "$PLAN" ] || die "no plan to apply; run plan first"
+  local removed; removed="$(destroyed)"
+  if [ -n "$removed" ] && [ "${AIDLC_ALLOW_DESTROY:-}" != "1" ]; then
+    echo "$removed" | sed 's/^/  /' >&2
+    die "the plan destroys or replaces the resources above; set AIDLC_ALLOW_DESTROY=1 to apply it"
+  fi
   echo "About to change AWS account $AIDLC_ACCOUNT_ID, region $AIDLC_REGION, environment $ENVIRONMENT."
   read -r -p "Type the environment name to apply the reviewed plan: " answer
   [ "$answer" = "$ENVIRONMENT" ] || die "not confirmed"
@@ -145,15 +167,36 @@ PY
   host="$(aws rds describe-db-clusters --db-cluster-identifier "$cluster" \
     --query 'DBClusters[0].Endpoint' --output text)"
   password="$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40)"
-  run_sql "ALTER ROLE aidlc_reader PASSWORD '$password'"
-  field reader_secret_ids | while IFS= read -r secret; do
+  # The credential goes through files only this user can read, never a command line.
+  local scratch; scratch="$(umask 077 && mktemp -d)"
+  # shellcheck disable=SC2064  # expand now: the variable is local to this function
+  trap "rm -rf '$scratch'" EXIT
+  (umask 077 && printf "ALTER ROLE aidlc_reader PASSWORD '%s'" "$password" > "$scratch/alter.sql")
+  aws rds-data execute-statement --resource-arn "$cluster" --secret-arn "$master" \
+    --database "$database" --sql "file://$scratch/alter.sql" >/dev/null
+  while IFS= read -r secret; do
     [ -n "$secret" ] || continue
-    aws secretsmanager put-secret-value --secret-id "$secret" --secret-string "$(
-      python3 -c 'import json,sys; print(json.dumps({"username":"aidlc_reader","password":sys.argv[1],"host":sys.argv[2],"port":5432,"dbname":sys.argv[3]}))' \
-        "$password" "$host" "$database"
-    )" >/dev/null
+    # Keep what an operator added to the document (for example allowed_initiatives); replace
+    # only the connection fields. A container with no value yet starts empty.
+    { aws secretsmanager get-secret-value --secret-id "$secret" --query SecretString \
+        --output text 2>/dev/null || echo '{}'; } |
+      (umask 077 && AIDLC_READER_PASSWORD="$password" python3 -c '
+import json, os, sys
+try:
+    document = json.loads(sys.stdin.read())
+except ValueError:
+    document = {}
+if not isinstance(document, dict):
+    document = {}
+document.update(username="aidlc_reader", password=os.environ["AIDLC_READER_PASSWORD"],
+                host=sys.argv[1], port=5432, dbname=sys.argv[2])
+json.dump(document, open(sys.argv[3], "w"))' "$host" "$database" "$scratch/secret.json")
+    aws secretsmanager put-secret-value --secret-id "$secret" \
+      --secret-string "file://$scratch/secret.json" >/dev/null ||
+      die "the reader password was changed in the database but not stored under $secret; run this command again"
     echo "Reader credential stored under $secret."
-  done
+  done < <(field reader_secret_ids)
+  rm -rf "$scratch"
   unset password
   echo "Running this command again rotates the reader credential; agents pick it up on the next rejected connection."
 }
