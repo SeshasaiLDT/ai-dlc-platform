@@ -105,6 +105,10 @@ def test_content_filtering_and_context_overflow_are_distinguished_and_still_acco
     assert filtered.metadata == {"usage": {"input_tokens": 5, "output_tokens": 1}}
     overflow = invoke(Client(reply={**reply, "stopReason": "model_context_window_exceeded"}))
     assert classify_model_failure(overflow) is ModelFailure.CONTEXT_CAPACITY
+    # Cut off at the output limit: partial text is not a completed answer.
+    truncated = invoke(Client(reply={**reply, "stopReason": "max_tokens"}))
+    assert truncated.status is ExecutionStatus.FAILED
+    assert truncated.error.code == "output_truncated" and not truncated.error.retryable
 
 
 @pytest.mark.parametrize(

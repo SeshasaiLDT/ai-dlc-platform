@@ -363,3 +363,20 @@ def test_a_seed_that_names_an_undefined_initiative_does_not_start(world):
     document["memberships"][0]["initiative_id"] = "someone-elses"
     with pytest.raises(ValueError, match="does not define"):
         build_platform(world.config, parse_seed(json.dumps(document)), world.clients)
+
+
+def test_a_resume_that_could_only_fail_out_of_sight_is_refused_instead_of_queued(world):
+    _, workspace = world.call("workspace.create", {"initiative_id": INITIATIVE, "name": "W"})
+    base = {"initiative_id": INITIATIVE, "workspace_id": workspace["workspace_id"]}
+    _, task = world.call("task.create", {**base, "title": "T"})
+    ref = {**base, "task_id": task["task_id"]}
+
+    never_started = world.call("task.resume", ref)
+    assert never_started[0] == 409 and never_started[1]["error"] == "execution_required"
+
+    started = world.task(step("investigation"))
+    event = api_event("task.resume", started, world.identity.token("dana"))
+    event["body"] = json.dumps({**json.loads(event["body"]), "extra": True})
+    malformed = world.adapter(event)
+    assert malformed["statusCode"] == 400
+    assert world.detached == [] and world.bedrock.prompts == []

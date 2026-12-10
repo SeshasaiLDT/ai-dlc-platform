@@ -159,6 +159,8 @@ def pg8000_connect(secret: ConnectionSecret):
         if detail.get("C") in {"28P01", "28000"}:
             raise CredentialRejected from None
         raise RuntimeError("knowledge store connection failed") from None
+    except Exception:  # noqa: BLE001 - driver and socket errors can name the host and port
+        raise RuntimeError("knowledge store connection failed") from None
     connection.autocommit = False
     return connection
 

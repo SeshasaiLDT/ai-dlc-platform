@@ -80,6 +80,9 @@ class BedrockConverseProvider:
             return self._failed(context, "content_policy_violation", metadata={"usage": reported})
         if response.get("stopReason") == "model_context_window_exceeded":
             return self._failed(context, "context_length_exceeded", metadata={"usage": reported})
+        if response.get("stopReason") == "max_tokens":
+            # Cut off at the output limit: not a complete answer, so not a success.
+            return self._failed(context, "output_truncated", metadata={"usage": reported})
         if not text:
             return self._failed(context, "provider_unavailable", True, {"usage": reported})
         return ExecutionResult(

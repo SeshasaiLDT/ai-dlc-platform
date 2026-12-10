@@ -80,6 +80,10 @@ def test_an_id_token_is_accepted_by_its_audience_claim(identity):
         ({"client_id": "another-app"}, InvalidAudienceError),
         ({"client_id": None, "aud": "another-app"}, InvalidAudienceError),
         ({"client_id": None}, InvalidAudienceError),
+        # A token minted for another API through this client is not for this one.
+        ({"aud": "another-api"}, InvalidAudienceError),
+        ({"exp": float("nan")}, InvalidClaimsError),
+        ({"exp": float("inf")}, InvalidClaimsError),
         ({"exp": 1}, ExpiredCredentialsError),
         ({"exp": "never"}, InvalidClaimsError),
         ({"exp": None}, InvalidClaimsError),
@@ -207,3 +211,37 @@ def test_configuration_must_be_https_and_name_an_audience(identity):
         OidcJwtProvider(issuer=ISSUER, audiences=set(), jwks=identity.jwks)
     with pytest.raises(ValueError):
         HttpJwksFetcher("http://idp.example/jwks.json")
+
+
+def test_a_key_source_outage_keeps_verified_keys_for_a_bounded_time_without_hammering(identity):
+    clock, calls, down = Clock(), [], []
+
+    def jwks():
+        calls.append(clock.now)
+        if down:
+            raise ConnectionError("unreachable")
+        return identity.jwks()
+
+    provider = OidcJwtProvider(
+        issuer=ISSUER, audiences={AUDIENCE}, jwks=jwks, monotonic_clock=clock
+    )
+    auth = AuthenticationService(provider)
+    credential = BearerCredential(identity.token("user-1"))
+    assert auth.authenticate(credential).subject_id == "user-1"
+
+    down.append(True)
+    clock.now += 301  # past the refresh interval
+    for _ in range(5):
+        assert auth.authenticate(credential).subject_id == "user-1"
+    assert len(calls) == 2  # one failed refresh, then none until the retry interval passes
+    clock.now += 31
+    assert auth.authenticate(credential).subject_id == "user-1"
+    assert len(calls) == 3
+
+    clock.now += 3600  # verified keys are not trusted indefinitely
+    with pytest.raises(AuthenticationProviderError):
+        auth.authenticate(credential)
+
+    down.clear()
+    clock.now += 31
+    assert auth.authenticate(credential).subject_id == "user-1"

@@ -161,11 +161,21 @@ class LambdaAdapter:
 
     def _hand_off(self, event: dict, headers: dict, body: bytes, status_operation: str) -> dict:
         payload = json.loads(body)
-        probe = json.dumps({"operation": status_operation, "request": payload.get("request")})
+        if set(payload) != {"operation", "request"}:
+            # The host would refuse this envelope; refuse it here rather than queue it.
+            return _response(400, {"error": "invalid_request"})
+        probe = json.dumps({"operation": status_operation, "request": payload["request"]})
         # Authenticates and authorizes the caller for this exact task before anything is queued.
         before = self._run(self._call("POST", "/invocations", headers, probe.encode()))
         if before["status"] != 200:
             return self._proxy(before)
+        try:
+            started = json.loads(before["body"]).get("execution") is not None
+        except (ValueError, AttributeError):
+            started = False
+        if not started:
+            # Nothing to drive. The detached run could only fail where no caller would see it.
+            return _response(409, {"error": "execution_required"})
         try:
             self._detach(
                 {
