@@ -31,7 +31,8 @@ from pathlib import Path
 
 from ai_dlc.adapters.capability_agents.dynamodb import DynamoDbCheckRecordStore
 from ai_dlc.adapters.gateway import InMemoryInvocationRecordStore
-from ai_dlc.adapters.knowledge import BedrockEmbedder, PgVectorSearch, pg8000_connect
+from ai_dlc.adapters.knowledge import PgVectorSearch, pg8000_connect
+from ai_dlc.adapters.knowledge.pgvector import query_embedder
 from ai_dlc.adapters.local_workspace import (
     InMemoryCommitHandoffStore,
     InMemoryWorkspaceAuditSink,
@@ -117,7 +118,7 @@ def build_agent_dependencies(
         vector_search = PgVectorSearch(
             # The only secret type an agent runtime can resolve.
             platform.secrets(ResourceType.KNOWLEDGE),
-            BedrockEmbedder(
+            query_embedder(
                 clients.bedrock_runtime,
                 model_id=config.embedding_model_id,
                 dimensions=config.embedding_dimensions,

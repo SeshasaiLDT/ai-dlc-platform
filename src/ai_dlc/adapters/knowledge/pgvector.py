@@ -170,7 +170,7 @@ class BedrockEmbedder:
 
     def __init__(self, client, *, model_id: str, dimensions: int, profile: str) -> None:
         self._client, self._model, self._dimensions = client, model_id, dimensions
-        self.profile = profile
+        self.profile, self.model_id = profile, model_id
 
     def embed(self, text: str) -> list[float]:
         response = self._client.invoke_model(
@@ -183,3 +183,18 @@ class BedrockEmbedder:
         if len(vector) != self._dimensions:
             raise ValueError("unexpected embedding size")
         return [float(item) for item in vector]
+
+
+def query_embedder(client, *, model_id: str, dimensions: int, profile: str) -> Embedder:
+    """The query embedder for a configured model: Cohere Embed for ``cohere.embed-*``, else Titan.
+
+    Each model family has its own request body. Any model that is not Cohere Embed keeps the
+    Titan request this platform has always sent, so existing configurations do not change.
+    """
+    from .cohere_query import CohereQueryEmbedder, is_cohere_embedding_model
+
+    if is_cohere_embedding_model(model_id):
+        return CohereQueryEmbedder(
+            client, model_id=model_id, dimensions=dimensions, profile=profile
+        )
+    return BedrockEmbedder(client, model_id=model_id, dimensions=dimensions, profile=profile)
