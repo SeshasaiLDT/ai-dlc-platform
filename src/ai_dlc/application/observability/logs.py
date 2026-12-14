@@ -50,6 +50,40 @@ class GatewayLogSink:
         self._logger.info(json.dumps(line, sort_keys=True, separators=(",", ":")))
 
 
+class KnowledgeRetrievalLogSink:
+    """RetrievalObserver: one line per retrieval.
+
+    Models, profile, candidate counts, stage timings and fallback reasons. The question, the
+    chunks, their sources' names and anything a model returned never reach this line.
+    """
+
+    def __init__(self, logger: logging.Logger | None = None, clock=lambda: datetime.now(UTC)):
+        self._logger = logger or logging.getLogger("ai_dlc.knowledge")
+        self._clock = clock
+
+    def retrieval(self, trace) -> None:
+        line: dict = {
+            "kind": "knowledge.retrieval",
+            "timestamp": self._clock().isoformat(),
+            "initiative_id": trace.initiative_id,
+            "mode": trace.mode,
+            "outcome": trace.outcome,
+            "sources": trace.sources,
+            "requested": trace.requested,
+            "reranked": trace.reranked,
+            "candidates": {name: int(count) for name, count in sorted(trace.candidates.items())},
+            "duration_ms": {
+                name: round(float(value), 1) for name, value in sorted(trace.duration_ms.items())
+            },
+            "degraded": [code for code in trace.degraded if safe_code(code)],
+        }
+        for name in ("embedding_profile", "embedding_model", "rerank_model", "error_code"):
+            if safe_code(getattr(trace, name)):
+                line[name] = getattr(trace, name)
+        level = logging.INFO if trace.outcome == "ok" else logging.WARNING
+        self._logger.log(level, json.dumps(line, sort_keys=True, separators=(",", ":")))
+
+
 def log_event(logger: logging.Logger, message: str, *, level: int = logging.INFO, **fields) -> None:
     """A structured application log line. Only identifiers, codes and safe attributes pass."""
     line: dict = {"message": safe_code(message) or "event"}

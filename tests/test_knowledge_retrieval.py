@@ -209,6 +209,16 @@ def test_permission_scope_and_store_failures_fail_closed():
         ask(service)
     assert error.value.code == "knowledge_unavailable" and "db-host" not in str(error.value)
 
+    # Telemetry sees the failure, and a failing observer never changes the outcome.
+    class Seen(list):
+        def retrieval(self, trace):
+            self.append((trace.mode, trace.error_code, dict(trace.candidates)))
+            raise RuntimeError("telemetry is down")
+
+    service.observers = (seen := Seen(),)
+    assert code(lambda: ask(service)) == "knowledge_unavailable"
+    assert seen == [("semantic", "knowledge_unavailable", {})]
+
     # A caller filter may not contradict a filter the binding makes mandatory.
     pinned = KnowledgeBinding(
         "shared-vector",

@@ -87,7 +87,7 @@ class Measured:
 def test_catalog_labels_are_bounded_and_never_identify_people_or_tasks():
     allowed = {
         "initiative", "capability", "outcome", "failure_domain", "operation", "status_class",
-        "tool", "model_role", "status", "source",
+        "tool", "model_role", "status", "source", "mode", "stage", "reason",
     }  # fmt: skip
     assert {label for d in CATALOG.values() for label in d.labels} == allowed
     for definition in CATALOG.values():

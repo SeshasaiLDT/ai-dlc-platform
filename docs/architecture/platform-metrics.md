@@ -31,6 +31,7 @@ definitions: `ai_dlc.adapters.observability.cloudwatch` and
 | Model usage | `model.calls`, `model.invocations`, `model.tokens.input`, `model.tokens.output` | `TracedModelProvider` spans; model governance through `MetricsTelemetry` |
 | Cost indicators | `model.cost.recorded`, `model.cost.estimated`, `model.budget.utilization`, `model.budget.exhausted`, `model.quota.exhausted`, `model.accounting.unknown` | model governance through `MetricsTelemetry` |
 | Tool failures | `tool.invocations{outcome,failure_domain}`, `gateway.tool.calls{outcome,failure_domain}` | `TracedToolProvider` spans; `GatewayMetricsSink` |
+| Knowledge retrieval | `knowledge.retrievals{mode,outcome,failure_domain}`, `knowledge.retrieval.stage.duration_ms{stage}`, `knowledge.retrieval.candidates{stage}`, `knowledge.retrieval.degraded{reason}` | `KnowledgeMetricsObserver`, called by `KnowledgeService` once per retrieval |
 | Agent health and readiness | `agents.registered{status}`, `capability.agents.ready{capability}` | `PlatformCollector` reading the agent registry repository with the registry readiness policy (below) |
 | Approval wait | `approval.decisions`, `approval.wait_ms`, `approval.pending`, `approval.pending.oldest_age_ms` | `MeteredApprovalRepository` (committed decisions); `PlatformCollector` |
 | Failure roll-up | `failures{source,failure_domain}` | all of the above |
