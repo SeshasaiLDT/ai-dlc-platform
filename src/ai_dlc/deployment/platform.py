@@ -57,6 +57,8 @@ class AwsClients:
     s3: Any
     secretsmanager: Any | None = None
     bedrock_runtime: Any | None = None
+    # The Bedrock Rerank API; built only when a reranking model is configured.
+    bedrock_agent_runtime: Any | None = None
     agentcore_control: Any | None = None
     lambda_: Any | None = None
 

@@ -33,6 +33,7 @@ from ai_dlc.adapters.capability_agents.dynamodb import DynamoDbCheckRecordStore
 from ai_dlc.adapters.gateway import InMemoryInvocationRecordStore
 from ai_dlc.adapters.knowledge import PgVectorSearch, pg8000_connect
 from ai_dlc.adapters.knowledge.pgvector import query_embedder
+from ai_dlc.adapters.knowledge.rerank import BedrockReranker
 from ai_dlc.adapters.local_workspace import (
     InMemoryCommitHandoffStore,
     InMemoryWorkspaceAuditSink,
@@ -51,6 +52,7 @@ from ai_dlc.application.gateway import (
     TrustedInvocationRegistry,
 )
 from ai_dlc.application.knowledge import KnowledgeService
+from ai_dlc.application.knowledge.hybrid import HybridRetriever
 from ai_dlc.application.local_workspace import GovernedWorkspaceService, LocalWorkspaceToolHandler
 from ai_dlc.application.local_workspace.ports import WorkspaceFailure
 from ai_dlc.application.model_governance import (
@@ -58,8 +60,13 @@ from ai_dlc.application.model_governance import (
     GovernedModelClient,
     ModelGovernanceService,
 )
-from ai_dlc.application.observability.logs import SpanLogSink
-from ai_dlc.application.observability.metrics import EmfMetricSink, Fanout, MetricsTelemetry
+from ai_dlc.application.observability.logs import KnowledgeRetrievalLogSink, SpanLogSink
+from ai_dlc.application.observability.metrics import (
+    EmfMetricSink,
+    Fanout,
+    KnowledgeMetricsObserver,
+    MetricsTelemetry,
+)
 from ai_dlc.application.observability.tracing import TracingTelemetry
 from ai_dlc.application.resource_bindings import ResourceType
 from ai_dlc.composition.capability_agents import (
@@ -68,7 +75,7 @@ from ai_dlc.composition.capability_agents import (
 )
 from ai_dlc.composition.operational import build_operational_state
 
-from .config import load_config
+from .config import DeploymentConfigError, load_config
 from .control_plane import _logger, _stdout_line
 from .platform import AwsClients, Platform, build_platform
 from .seed import load_seed
@@ -101,6 +108,7 @@ def build_agent_dependencies(
     model_provider=None,
     vector_search=None,
     workspace_root: Path | None = None,
+    connect=pg8000_connect,
 ) -> CapabilityHostDependencies:
     config, clients = platform.config, platform.clients
     profiles = RoleProfiles.defaults()
@@ -113,7 +121,7 @@ def build_agent_dependencies(
         FallbackPlanner(platform.model_registry, profiles),
     )
 
-    knowledge = None
+    settings = config.retrieval_settings
     if vector_search is None and config.embedding_model_id and clients.secretsmanager is not None:
         vector_search = PgVectorSearch(
             # The only secret type an agent runtime can resolve.
@@ -124,11 +132,9 @@ def build_agent_dependencies(
                 dimensions=config.embedding_dimensions,
                 profile=config.embedding_profile,
             ),
-            pg8000_connect,
-        )
-    if vector_search is not None:
-        knowledge = KnowledgeService(
-            platform.contexts, platform.bindings, vector_search, environment=config.environment
+            connect,
+            lexical_timeout_ms=settings.lexical_timeout_ms,
+            lexical_max_terms=settings.lexical_max_terms,
         )
 
     state = build_operational_state(
@@ -143,6 +149,33 @@ def build_agent_dependencies(
         metric_sinks=(EmfMetricSink(_stdout_line),),
         environment=config.environment,
     )
+
+    knowledge = None
+    if vector_search is not None:
+        hybrid = None
+        if config.retrieval_mode == "hybrid":
+            reranker = None
+            if config.rerank_model_arn is not None:
+                if clients.bedrock_agent_runtime is None:
+                    # Configured to rerank but given no client: refuse to start half-configured.
+                    raise DeploymentConfigError(
+                        "AIDLC_DEPLOY_RERANK_MODEL_ARN is set but no rerank client was built"
+                    )
+                reranker = BedrockReranker(
+                    clients.bedrock_agent_runtime, model_arn=config.rerank_model_arn
+                )
+            hybrid = HybridRetriever(vector_search, reranker, settings)
+        knowledge = KnowledgeService(
+            platform.contexts,
+            platform.bindings,
+            vector_search,
+            environment=config.environment,
+            hybrid=hybrid,
+            observers=(
+                KnowledgeMetricsObserver(state.metrics),
+                KnowledgeRetrievalLogSink(_logger("ai_dlc.knowledge")),
+            ),
+        )
 
     discovery = GatewayDiscovery(GatewayCatalog.from_handlers(), platform.tool_policies)
     gateway = GatewayRuntimeAccess(
@@ -206,6 +239,27 @@ def boto_clients(region: str, *names: str) -> dict:
     return {name: boto3.client(name, config=settings) for name in names}
 
 
+def rerank_client(region: str, timeout_ms: int):
+    """The Bedrock Rerank client: one attempt, bounded by the configured rerank timeout.
+
+    A retry inside the SDK would outlive the request budget; a failed or slow rerank falls back
+    to the fused order instead.
+    """
+    import boto3
+    from botocore.config import Config
+
+    seconds = max(timeout_ms / 1000.0, 0.1)
+    return boto3.client(
+        "bedrock-agent-runtime",
+        config=Config(
+            region_name=region,
+            connect_timeout=min(seconds, 2.0),
+            read_timeout=seconds,
+            retries={"total_max_attempts": 1, "mode": "standard"},
+        ),
+    )
+
+
 def dependencies(environ: Mapping[str, str] | None = None) -> CapabilityHostDependencies:
     """Entry point named by ``AIDLC_CAPABILITY_DEPENDENCIES`` in the agent image."""
     config = load_config(environ if environ is not None else os.environ)
@@ -215,6 +269,11 @@ def dependencies(environ: Mapping[str, str] | None = None) -> CapabilityHostDepe
         s3=made["s3"],
         secretsmanager=made["secretsmanager"],
         bedrock_runtime=made["bedrock-runtime"],
+        bedrock_agent_runtime=(
+            rerank_client(config.region, config.retrieval_settings.rerank_timeout_ms)
+            if config.rerank_model_arn is not None
+            else None
+        ),
     )
     seed = load_seed(config.seed_uri, s3_client=clients.s3)
     return build_agent_dependencies(build_platform(config, seed, clients))

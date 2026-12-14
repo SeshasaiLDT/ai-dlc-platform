@@ -7,7 +7,8 @@
 #   plan [build]          write a reviewable plan (tfplan) for a build; changes nothing
 #   apply                 apply the plan written by `plan`; asks for typed confirmation
 #   images                build both images from the checked-out develop commit and publish them
-#   database              apply the knowledge schema and set the read-only role's credential
+#   database              apply the knowledge schema (vector and lexical search), backfill the
+#                         lexical columns, and set the read-only role's credential
 #   smoke                 read-only checks against the deployed environment
 #   builds                list published builds (for promotion and rollback)
 #
@@ -154,14 +155,30 @@ cmd_database() {
   run_sql() { aws rds-data execute-statement --resource-arn "$cluster" --secret-arn "$master" \
     --database "$database" --sql "$1" >/dev/null; }
 
-  python3 - "$ROOT/infrastructure/database/knowledge.sql" <<'PY' | while IFS= read -r -d '' statement; do run_sql "$statement"; done
+  local schema
+  for schema in knowledge.sql knowledge-lexical.sql; do
+  python3 - "$ROOT/infrastructure/database/$schema" <<'PY' | while IFS= read -r -d '' statement; do run_sql "$statement"; done
 import sys
 for statement in open(sys.argv[1]).read().split("\n--;\n"):
     lines = [line for line in statement.splitlines() if not line.startswith("--")]
     if "".join(lines).strip():
         sys.stdout.write("\n".join(lines).strip() + "\0")
 PY
+  done
   echo "Schema applied."
+
+  # Chunks stored before lexical search existed join its corpus here, a bounded batch per
+  # statement. On a store that is already complete the first call returns 0.
+  local changed total=0 batch=0
+  number() { aws rds-data execute-statement --resource-arn "$cluster" --secret-arn "$master" \
+    --database "$database" --sql "$1" --query 'records[0][0].longValue' --output text; }
+  while :; do
+    changed="$(number 'SELECT knowledge.lexical_backfill(500)')"
+    [ "$changed" -gt 0 ] 2>/dev/null || break
+    total=$((total + changed)); batch=$((batch + 1))
+    [ "$batch" -lt 20000 ] || die "the lexical backfill did not finish; run this command again"
+  done
+  echo "Lexical backfill: $total chunks updated, $(number 'SELECT count(*) FROM knowledge.chunks WHERE lexical_tf IS NULL') still pending."
 
   local host password
   host="$(aws rds describe-db-clusters --db-cluster-identifier "$cluster" \

@@ -28,6 +28,12 @@ artifact_bucket_aliases = ["artifacts"]
 
 # alarm_email = "REPLACE-WITH-ON-CALL-ADDRESS"
 
+# Hybrid knowledge retrieval (docs/operations/hybrid-retrieval.md). Off unless set. Run
+# `scripts/deploy/platform.sh database` first: it applies the lexical schema and backfills.
+# retrieval_mode   = "hybrid"
+# rerank_model_arn = "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0"
+# retrieval_settings = { candidates_per_leg = 30, rerank_candidates = 20, budget_ms = 8000 }
+
 # Set by scripts/deploy/deploy.sh from the published build; do not edit by hand.
 # build_id                   = "<full commit SHA>"
 # control_plane_image_digest = "sha256:..."
