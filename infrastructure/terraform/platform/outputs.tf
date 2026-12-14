@@ -60,6 +60,20 @@ output "knowledge_database" {
     master_secret_arn = aws_rds_cluster.knowledge.master_user_secret[0].secret_arn
     database          = aws_rds_cluster.knowledge.database_name
     reader_secret_ids = [for key, secret in aws_secretsmanager_secret.connection : secret.name if startswith(key, "knowledge/")]
+    # Null until ingestion_routes is set: the database command then skips the writer.
+    writer_secret_id = one(aws_secretsmanager_secret.ingestion_writer[*].name)
+  }
+}
+
+output "knowledge_ingestion" {
+  description = "Where to upload, what runs, and where failed events go. Null values until ingestion is configured and its image is published."
+  value = {
+    intake_bucket   = try(aws_s3_bucket.this["intake"].id, null)
+    prefixes        = local.ingestion_prefixes
+    function        = local.ingestion_enabled ? local.ingestion_name : null
+    log_group       = one(aws_cloudwatch_log_group.ingestion[*].name)
+    failure_queue   = one(aws_sqs_queue.ingestion_failures[*].url)
+    embedding_model = var.ingestion_embedding_model_id
   }
 }
 

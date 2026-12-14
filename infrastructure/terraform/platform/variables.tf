@@ -196,6 +196,110 @@ variable "embedding_profile" {
   default     = "titan-v2-1024"
 }
 
+# -- knowledge ingestion -----------------------------------------------------------------------
+
+variable "ingestion_routes" {
+  description = <<-EOT
+    Intake prefixes and the logical source each one feeds. This is the only thing that decides
+    where an uploaded object is attributed: object content and metadata never do. Each route
+    must be backed by the seed (initiative, enabled knowledge source, its Resource Binding and,
+    for code, one of the initiative's repositories) or the function refuses to start.
+    Empty creates no ingestion resources.
+  EOT
+  type = list(object({
+    prefix              = string
+    initiative_id       = string
+    knowledge_source_id = string
+    source_class        = string
+    repository          = optional(string)
+  }))
+  default = []
+
+  validation {
+    condition = alltrue([
+      for route in var.ingestion_routes :
+      can(regex("^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*/$", route.prefix))
+      && contains(["code", "functional_concept", "design_document", "release_note", "runbook", "other"], route.source_class)
+      && (route.source_class == "code") == (route.repository != null)
+    ])
+    error_message = "A route prefix is a relative path ending in '/'; source_class is one of the knowledge source classes; code routes (and only code routes) name a repository."
+  }
+}
+
+variable "ingestion_image_digest" {
+  description = "sha256:... digest of the ingestion image in this stack's repository. Null until published."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.ingestion_image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.ingestion_image_digest))
+    error_message = "Images are deployed by digest (sha256:<64 hex>), never by tag."
+  }
+}
+
+variable "ingestion_connection_alias" {
+  description = "The knowledge connection alias whose database the ingestion function writes to. Every route's Resource Binding must use it."
+  type        = string
+  default     = "shared-vector"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,79}$", var.ingestion_connection_alias))
+    error_message = "A connection alias is a lowercase name, never an endpoint."
+  }
+}
+
+variable "ingestion_embedding_model_id" {
+  description = "Bedrock model that embeds ingested chunks. The function speaks the Cohere Embed v4 request and response only."
+  type        = string
+  default     = "cohere.embed-v4:0"
+}
+
+variable "ingestion_embedding_profile" {
+  description = "Embedding space the ingested rows are written under. Agents retrieve them only when embedding_profile is the same."
+  type        = string
+  default     = "cohere-embed-v4-1024"
+}
+
+variable "ingestion_model_resource_arns" {
+  description = "Bedrock ARNs the ingestion function may invoke. Null allows exactly the foundation model named by ingestion_embedding_model_id in this region. Set it when the model is reached through an inference profile."
+  type        = list(string)
+  default     = null
+}
+
+variable "ingestion_limits" {
+  description = "Bounds on one ingestion. Sizes are characters; embed_batch_size is at most 96 (the model's limit)."
+  type = object({
+    chunk_chars         = optional(number, 2000)
+    chunk_overlap_chars = optional(number, 200)
+    max_object_bytes    = optional(number, 1048576)
+    max_chunks          = optional(number, 500)
+    embed_batch_size    = optional(number, 48)
+  })
+  default = {}
+
+  validation {
+    condition     = var.ingestion_limits.embed_batch_size >= 1 && var.ingestion_limits.embed_batch_size <= 96
+    error_message = "embed_batch_size must be between 1 and 96."
+  }
+}
+
+variable "ingestion_timeout_seconds" {
+  description = "Function timeout. 45 seconds of it are reserved for the database publish."
+  type        = number
+  default     = 300
+}
+
+variable "ingestion_reserved_concurrency" {
+  description = "Most ingestions running at once: bounds database connections and Bedrock request rate. Lambda refuses a reservation that leaves the account fewer than 10 unreserved executions; -1 reserves nothing."
+  type        = number
+  default     = 4
+
+  validation {
+    condition     = var.ingestion_reserved_concurrency == -1 || (var.ingestion_reserved_concurrency >= 1 && var.ingestion_reserved_concurrency <= 50)
+    error_message = "ingestion_reserved_concurrency is -1 (no reservation) or between 1 and 50."
+  }
+}
+
 # -- network -----------------------------------------------------------------------------------
 
 variable "vpc_cidr" {

@@ -18,6 +18,7 @@ from ai_dlc.application.secrets import SecretRef
 from ai_dlc.composition.capability_agents import _ENV_FIELDS, DEPENDENCIES_KEY, load_host_config
 from ai_dlc.deployment.agent_entry import resolve_environment
 from ai_dlc.deployment.config import DeploymentConfig
+from ai_dlc.deployment.ingestion import IngestionConfig, writer_secret_name
 from ai_dlc.domain.identity import Capability
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,8 +90,13 @@ def test_only_agents_can_read_connection_secrets_and_only_under_their_environmen
     assert "secretsmanager:GetSecretValue" in TERRAFORM["agents.tf"]
     assert ":secret:${local.secret_path}/${type}/*" in TERRAFORM["agents.tf"]
     for name, text in TERRAFORM.items():
-        if name != "agents.tf":
+        if name not in ("agents.tf", "ingestion.tf"):
             assert "secretsmanager:Get" not in text, name
+    # The ingestion function reads exactly one secret, and it is not a connection secret.
+    ingestion = TERRAFORM["ingestion.tf"]
+    assert ingestion.count("secretsmanager:GetSecretValue") == 1
+    assert "resources = [aws_secretsmanager_secret.ingestion_writer[0].arn]" in ingestion
+    assert "local.secret_path" not in ingestion
     # No wildcard-resource statement in an identity policy grants data access. Statements that
     # name principals are resource policies, where "*" means the one resource they sit on.
     for document in re.findall(r"statement \{(.*?)\n  \}", ALL, re.S):
@@ -99,6 +105,10 @@ def test_only_agents_can_read_connection_secrets_and_only_under_their_environmen
             assert actions <= {
                 "ecr:GetAuthorizationToken", "cloudwatch:PutMetricData", "xray:PutTraceSegments",
                 "xray:PutTelemetryRecords", "xray:GetSamplingRules", "xray:GetSamplingTargets",
+                # Lambda's own network interfaces in the VPC: no resource-level permissions.
+                "ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces",
+                "ec2:DescribeSubnets", "ec2:DeleteNetworkInterface",
+                "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses",
             }, actions  # fmt: skip
     # s3:* appears only in Deny; kms:* only in the key policy's delegation to account IAM.
     assert ALL.count('"kms:*"') == 1 and 'sid       = "AccountIamPolicies"' in ALL
@@ -162,6 +172,7 @@ def test_the_schema_has_a_column_for_every_chunk_field_the_adapter_selects():
     [
         ("agent.Dockerfile", "ai_dlc.deployment.agent_entry"),
         ("control-plane.Dockerfile", "ai_dlc.deployment.lambda_entry"),
+        ("ingestion.Dockerfile", "ai_dlc.deployment.ingestion_entry"),
     ],
 )
 def test_images_start_an_entry_point_that_exists_and_do_not_run_as_root(dockerfile, entry):
@@ -182,3 +193,99 @@ def test_the_deploy_script_cannot_apply_without_a_reviewed_plan_and_confirmation
     assert "Type the environment name to apply the reviewed plan" in script
     assert "different account than AIDLC_ACCOUNT_ID" in script
     assert "set -euo pipefail" in script and "set -x" not in script
+
+
+# -- knowledge ingestion -------------------------------------------------------------------------
+
+
+def test_the_ingestion_environment_terraform_writes_is_one_the_function_accepts():
+    ingestion = TERRAFORM["ingestion.tf"]
+    written = set(re.findall(r"AIDLC_INGEST_([A-Z_]+)\s*=", ingestion))
+    fields = {name.upper() for name in IngestionConfig.model_fields}
+    required = {
+        name.upper() for name, field in IngestionConfig.model_fields.items() if field.is_required()
+    }
+    assert required <= written <= fields
+    assert not re.findall(r"AIDLC_INGEST_", ALL.replace(ingestion, ""))
+    assert "AIDLC_INGEST_ROUTES              = jsonencode(var.ingestion_routes)" in ingestion
+    # The model and space the brief names are the defaults, in code and in Terraform.
+    assert IngestionConfig.model_fields["embedding_model_id"].default == "cohere.embed-v4:0"
+    assert IngestionConfig.model_fields["embedding_profile"].default == "cohere-embed-v4-1024"
+    variables = TERRAFORM["variables.tf"]
+    assert 'default     = "cohere.embed-v4:0"' in variables
+    assert 'default     = "cohere-embed-v4-1024"' in variables
+
+
+def test_the_writer_secret_is_named_as_the_code_derives_it_and_agents_cannot_read_it():
+    ingestion = TERRAFORM["ingestion.tf"]
+    assert (
+        'ingestion_writer_secret = "${var.secret_prefix}/${var.environment}/ingestion/'
+        'knowledge-writer/${var.ingestion_connection_alias}"'
+    ) in ingestion
+    name = writer_secret_name("aidlc", "dev", "shared-vector")
+    assert name == "aidlc/dev/ingestion/knowledge-writer/shared-vector"
+    # Agent roles read only ".../connections/<type>/*": the writer secret is outside it.
+    agent_scope = SecretRef("aidlc", "dev", ResourceType.KNOWLEDGE, "x").name.rsplit("/", 2)[0]
+    assert agent_scope == "aidlc/dev/connections" and not name.startswith(agent_scope + "/")
+    assert "ingestion" not in TERRAFORM["agents.tf"].split('data "aws_iam_policy_document"')[1]
+
+
+def test_the_ingestion_function_is_invoked_only_by_the_intake_bucket_and_can_only_read_it():
+    ingestion = TERRAFORM["ingestion.tf"]
+    permission = ingestion.split('resource "aws_lambda_permission" "ingestion_from_intake"')[1]
+    permission = permission.split("\n}\n")[0]
+    assert 'principal      = "s3.amazonaws.com"' in permission
+    assert 'source_arn     = aws_s3_bucket.this["intake"].arn' in permission
+    assert "source_account = var.account_id" in permission
+    assert ingestion.count("lambda:InvokeFunction") == 1
+    assert (
+        'events              = ["s3:ObjectCreated:*"]' in ingestion
+        and "ObjectRemoved" not in ingestion
+    )
+    assert "filter_prefix       = lambda_function.value" in ingestion
+    policy = ingestion.split('data "aws_iam_policy_document" "ingestion"')[1]
+    policy = policy.split('resource "aws_iam_role_policy" "ingestion"')[0]
+    actions = set(re.findall(r'"([a-z0-9-]+:[A-Z][A-Za-z*]+)"', policy)) - {"kms:ViaService"}
+    assert actions == {
+        "logs:CreateLogStream", "logs:PutLogEvents", "s3:GetObject", "s3:GetObjectVersion",
+        "kms:Decrypt", "bedrock:InvokeModel", "secretsmanager:GetSecretValue", "sqs:SendMessage",
+        "ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets",
+        "ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses",
+        "ec2:UnassignPrivateIpAddresses",
+    }  # fmt: skip
+    assert '"${aws_s3_bucket.this["intake"].arn}/${prefix}*"' in ingestion
+    # Private subnets, its own security group, no route to the internet, bounded and observable.
+    assert "security_group_ids = [aws_security_group.ingestion[0].id]" in ingestion
+    assert "0.0.0.0/0" not in ingestion
+    assert "maximum_retry_attempts       = 2" in ingestion and "on_failure" in ingestion
+    assert "reserved_concurrent_executions = var.ingestion_reserved_concurrency" in ingestion
+    # The intake bucket gets every control the other data buckets get, and no workload but
+    # the ingestion function is granted it.
+    assert "intake = " in TERRAFORM["storage.tf"]
+    for name in ("agents.tf", "control_plane.tf"):
+        assert "intake" not in TERRAFORM[name], name
+
+
+def test_the_ingestion_schema_is_additive_and_only_the_writer_can_write():
+    reader = (ROOT / "infrastructure/database/knowledge.sql").read_text()
+    sql = (ROOT / "infrastructure/database/knowledge-ingestion.sql").read_text()
+    statements = [
+        "\n".join(line for line in part.splitlines() if not line.startswith("--")).strip()
+        for part in sql.split("\n--;\n")
+    ]
+    assert all(statements)
+    for statement in statements:  # nothing alters, drops or rebuilds what already exists
+        assert not re.search(r"\b(DROP|ALTER|TRUNCATE|REINDEX|RENAME)\b", statement), statement
+    assert "CREATE TABLE IF NOT EXISTS knowledge.ingested_objects" in sql
+    assert "PRIMARY KEY (bucket, object_key, embedding_profile)" in sql
+    assert "GRANT SELECT, INSERT, DELETE ON knowledge.chunks TO aidlc_ingest_writer" in sql
+    assert (
+        "GRANT SELECT, INSERT, UPDATE ON knowledge.ingested_objects TO aidlc_ingest_writer" in sql
+    )
+    assert "aidlc_reader" not in sql and "aidlc_ingest_writer" not in reader
+    assert "PASSWORD" not in sql
+    script = (ROOT / "scripts/deploy/platform.sh").read_text()
+    assert "for schema in knowledge.sql knowledge-ingestion.sql; do" in script
+    assert "set_credential aidlc_ingest_writer" in script
+    example = (STACK / "ingestion.dev.tfvars.example").read_text()
+    assert not re.search(r"\b\d{12}\b", example) and "ingestion_routes = [" in example
