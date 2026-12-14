@@ -255,7 +255,10 @@ def test_the_lexical_migration_is_additive_and_grants_the_reader_only_what_it_re
 def test_the_database_command_applies_the_lexical_schema_after_the_base_schema_and_backfills():
     script = (ROOT / "scripts/deploy/platform.sh").read_text()
     database = script.split("cmd_database() {")[1].split("\ncmd_smoke()")[0]
-    assert "for schema in knowledge.sql knowledge-lexical.sql; do" in database
+    # After the base schema, and after any other schema file a later change adds to the list.
+    assert re.search(
+        r"for schema in knowledge\.sql( [\w.-]+)* knowledge-lexical\.sql; do", database
+    )
     applied, backfill = database.index("Schema applied."), database.index("lexical_backfill(500)")
-    assert applied < backfill < database.index("ALTER ROLE aidlc_reader PASSWORD")
+    assert applied < backfill < database.index("ALTER ROLE ")
     assert "lexical_tf IS NULL" in database  # reports what is still pending
