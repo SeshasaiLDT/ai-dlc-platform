@@ -71,7 +71,7 @@ export AIDLC_SEED=$PWD/configs/deployments/staging.yaml
 scripts/deploy/platform.sh database
 ```
 
-Applies `infrastructure/database/knowledge.sql` through the RDS Data API, sets a generated password on the read-only role and stores it in Secrets Manager. Nothing is printed. Running it again rotates the credential.
+Applies `infrastructure/database/knowledge.sql` and then `infrastructure/database/knowledge-lexical.sql` (the additive schema for BM25 search) through the RDS Data API, brings any existing chunks into the lexical corpus in batches, sets a generated password on the read-only role and stores it in Secrets Manager. Nothing is printed. Running it again rotates the credential. Lexical search is only used when `retrieval_mode = "hybrid"`; see [Hybrid knowledge retrieval](hybrid-retrieval.md).
 
 The table is empty afterwards. There is no ingestion pipeline yet, so retrieval returns nothing and investigations report insufficient evidence until chunks are loaded by other means.
 

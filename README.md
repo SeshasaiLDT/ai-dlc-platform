@@ -169,6 +169,9 @@ pgvector layouts behind Resource Bindings, the chunk metadata model and the
 retrieval port. The pgvector adapter (`ai_dlc.adapters.knowledge`) implements
 the port and is tested against a database double; no instance has been
 provisioned and no ingestion pipeline exists.
+[Hybrid knowledge retrieval](docs/operations/hybrid-retrieval.md) adds opt-in
+BM25 search, rank fusion and Bedrock reranking to the same port; it is tested
+on PostgreSQL with pgvector and has not been deployed.
 
 ## Security, quality and operations
 
