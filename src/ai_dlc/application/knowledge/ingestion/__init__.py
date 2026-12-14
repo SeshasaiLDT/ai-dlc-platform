@@ -1,0 +1,56 @@
+"""Knowledge ingestion: uploaded code and documents become embedded chunks."""
+
+from .chunking import chunk_text
+from .extraction import CODE_FILE_NAMES, CODE_FORMATS, DOCUMENT_FORMATS, extract, format_for
+from .models import (
+    ChunkLocation,
+    ChunkRow,
+    ChunkStore,
+    DocumentEmbedder,
+    IngestionFailed,
+    IngestionRejected,
+    IngestionRoute,
+    IngestionSettings,
+    ObjectEvent,
+    ObjectReader,
+    Outcome,
+    Publication,
+    PublishedState,
+    ResolvedRoute,
+    RouteTable,
+    SourceIdentity,
+    decide,
+    sequencer_is_newer,
+)
+from .service import IngestionResult, IngestionService, ingestion_id_for, validate_vectors
+
+__all__ = [
+    "CODE_FILE_NAMES",
+    "CODE_FORMATS",
+    "DOCUMENT_FORMATS",
+    "ChunkLocation",
+    "ChunkRow",
+    "ChunkStore",
+    "DocumentEmbedder",
+    "IngestionFailed",
+    "IngestionRejected",
+    "IngestionResult",
+    "IngestionRoute",
+    "IngestionSettings",
+    "IngestionService",
+    "ObjectEvent",
+    "ObjectReader",
+    "Outcome",
+    "Publication",
+    "PublishedState",
+    "ResolvedRoute",
+    "RouteTable",
+    "SourceIdentity",
+    "chunk_text",
+    "decide",
+    "extract",
+    "format_for",
+    "ingestion_id_for",
+    "sequencer_is_newer",
+    "validate_vectors",
+]
