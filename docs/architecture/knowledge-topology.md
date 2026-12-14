@@ -3,8 +3,9 @@
 Status: **design, with a retrieval adapter**. The logical retrieval contract and its
 isolation rules (`ai_dlc.application.knowledge`) and a pgvector adapter
 (`ai_dlc.adapters.knowledge`, schema in `infrastructure/database/knowledge.sql`) are
-implemented and tested against doubles. No PostgreSQL instance has been provisioned and no
-ingestion pipeline exists.
+implemented and tested against doubles. An S3-triggered ingestion function that writes this
+metadata model is described in [knowledge ingestion](../operations/knowledge-ingestion.md);
+it is not deployed.
 
 ## Boundary
 
