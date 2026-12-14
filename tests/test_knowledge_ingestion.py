@@ -326,6 +326,24 @@ def test_a_newer_revision_replaces_every_chunk_of_the_older_one():
     ]
 
 
+def test_objects_that_share_a_logical_identity_keep_their_own_chunks():
+    archive_prefix = "travel-platform/architecture-archive/"
+    world = IngestionWorld(routes=[*ROUTES, {**ROUTES[0], "prefix": archive_prefix}])
+    world.store.rows.append(  # loaded by other means, same source, document and path
+        {"relation": "knowledge.chunks", "ingestion_id": "manual-1", "path": "x.md",
+         "document_id": "x.md", "chunk_index": 0, "content": "pre-existing"}
+    )  # fmt: skip
+    world.upload(DOCUMENT_PREFIX + "x.md", "# Live\n\nfirst\n")
+    world.upload(archive_prefix + "x.md", "# Archive\n\ncopy\n")
+    contents = lambda: sorted(row["content"] for row in world.rows)  # noqa: E731
+    assert contents() == ["# Archive\n\ncopy", "# Live\n\nfirst", "pre-existing"]
+    assert len({(row["document_id"], row["path"]) for row in world.rows}) == 1
+    world.upload(DOCUMENT_PREFIX + "x.md", "# Live\n\nsecond\n")
+    assert contents() == ["# Archive\n\ncopy", "# Live\n\nsecond", "pre-existing"]
+    world.upload(archive_prefix + "x.md", "# Archive\n\nrevised\n")
+    assert contents() == ["# Archive\n\nrevised", "# Live\n\nsecond", "pre-existing"]
+
+
 def test_an_older_event_never_replaces_a_newer_indexed_revision():
     world = IngestionWorld()
     older = world.s3.put(DOCUMENT_KEY, "# Old\n\nolder revision\n")

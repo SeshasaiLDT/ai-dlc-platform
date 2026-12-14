@@ -5,10 +5,16 @@ One transaction per object version:
 1. take a transaction-scoped advisory lock on the object and profile, then lock its row in
    ``knowledge.ingested_objects`` (the row may not exist yet; the advisory lock covers that);
 2. decide, against the locked row, whether this version is new, a replay or older;
-3. delete the chunks of the source as retrieval sees it, insert the complete new set, and
-   record the version in ``ingested_objects``;
+3. delete the rows the object's *previous* publication wrote, insert the complete new set,
+   and record the version in ``ingested_objects``;
 4. commit. Any error rolls everything back, so the previously published revision stays
    exactly as it was and readers never see a partial set.
+
+Ownership is exact. The lock and the state row are per bucket, key and profile, so the delete
+is too: it removes only rows carrying the ``ingestion_id`` recorded for this object's previous
+publication, in the relation and scope recorded with it. A first publication deletes nothing.
+Rows written by another object that maps to the same logical source and path, and rows that
+were in the table before ingestion existed, are never touched.
 
 Concurrent deliveries of the same object wait at step 1; the second one then finds its own
 revision already recorded and changes nothing. Every value is a bound parameter. Relation
@@ -86,19 +92,24 @@ _STATE_UPSERT = (
 )
 
 
-def delete_statement(relation: str, identity: SourceIdentity) -> tuple[str, tuple]:
-    """Every chunk of one source under one profile, whoever wrote it."""
+def delete_statement(previous: PublishedState) -> tuple[str, tuple]:
+    """The rows one recorded publication wrote, and no others.
+
+    ``ingestion_id`` is unique to an object version and profile. The scope columns repeat what
+    the state row recorded, so the statement can only ever reach the source it published to.
+    """
+    identity = previous.identity
     sql = (
-        f"DELETE FROM {_relation(relation)} WHERE "
-        '"initiative_id" = %s AND "knowledge_source_id" = %s AND "embedding_profile" = %s '
-        'AND "repository" IS NOT DISTINCT FROM CAST(%s AS text) '
-        'AND "document_id" IS NOT DISTINCT FROM CAST(%s AS text) '
-        'AND "path" IS NOT DISTINCT FROM CAST(%s AS text)'
+        f"DELETE FROM {_relation(previous.relation)} WHERE "
+        '"ingestion_id" = %s AND "initiative_id" = %s AND "knowledge_source_id" = %s '
+        'AND "embedding_profile" = %s'
     )
     return sql, (
-        identity.initiative_id, identity.knowledge_source_id, identity.embedding_profile,
-        identity.repository, identity.document_id, identity.path,
-    )  # fmt: skip
+        previous.ingestion_id,
+        identity.initiative_id,
+        identity.knowledge_source_id,
+        identity.embedding_profile,
+    )
 
 
 def insert_statements(publication: Publication) -> list[tuple[str, tuple]]:
@@ -175,7 +186,6 @@ class PgVectorChunkStore:
         profile = publication.identity.embedding_profile
         # Built before connecting: an invalid relation name never opens a transaction.
         inserts = insert_statements(publication)
-        delete_new = delete_statement(publication.location.relation, publication.identity)
 
         def write(connection) -> Outcome:
             cursor = connection.cursor()
@@ -195,13 +205,10 @@ class PgVectorChunkStore:
             if outcome != "published":
                 connection.rollback()
                 return outcome
-            # A route change can move an object to another source or table: clear the old one.
-            if current is not None and (current.relation, current.identity) != (
-                publication.location.relation,
-                publication.identity,
-            ):
-                cursor.execute(*delete_statement(current.relation, current.identity))
-            cursor.execute(*delete_new)
+            # Only what this object's previous publication wrote, where it wrote it: after a
+            # route change that is the old source or table. Nothing on a first publication.
+            if current is not None:
+                cursor.execute(*delete_statement(current))
             for statement in inserts:
                 cursor.execute(*statement)
             identity = publication.identity
@@ -302,10 +309,13 @@ class InMemoryChunkStore:
             )
             if outcome != "published":
                 return outcome
-            gone = [(publication.location.relation, identity)]
-            if current is not None:
-                gone.append((current.relation, current.identity))
-            staged = [row for row in self.rows if (row["relation"], row["identity"]) not in gone]
+            staged = [
+                row
+                for row in self.rows
+                if current is None
+                or (row["relation"], row["ingestion_id"])
+                != (current.relation, current.ingestion_id)
+            ]
             staged.extend(
                 {
                     "relation": publication.location.relation,

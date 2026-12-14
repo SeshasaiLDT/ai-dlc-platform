@@ -23,6 +23,7 @@ from support.ingestion import (
     BUCKET,
     CODE_PREFIX,
     DOCUMENT_PREFIX,
+    ROUTES,
     SAMPLES,
     IngestionWorld,
     bag_of_words,
@@ -36,6 +37,7 @@ from ai_dlc.application.knowledge.ingestion import (
     ChunkRow,
     IngestionFailed,
     Publication,
+    PublishedState,
     SourceIdentity,
 )
 from ai_dlc.application.knowledge.models import ChunkMetadata
@@ -125,26 +127,55 @@ def store_over(connection):
 # -- statements ----------------------------------------------------------------------------------
 
 
-def test_a_publish_is_one_transaction_lock_decide_replace_record_commit():
-    connection = Recorder()
-    assert store_over(connection).publish(publication()) == "published"
-    expected = [
-        "SET LOCAL statement_timeout = 30000",
-        "SET LOCAL lock_timeout = 15000",
-        "SELECT pg_advisory_xact_lock(CAST(%s AS bigint))",
-        'SELECT "revision", "sequencer", "ingestion_id"',
-        'DELETE FROM "knowledge"."chunks" WHERE',
-        'INSERT INTO "knowledge"."chunks" (',
-        'INSERT INTO "knowledge"."ingested_objects" (',
-    ]
-    assert len(connection.statements) == len(expected)
+def statements_of(connection, expected):
+    assert len(connection.statements) == len(expected), [sql for sql, _ in connection.statements]
     for (sql, _), prefix in zip(connection.statements, expected, strict=True):
         assert sql.startswith(prefix), sql
+
+
+def test_a_first_publication_is_one_transaction_and_deletes_nothing():
+    connection = Recorder()
+    assert store_over(connection).publish(publication()) == "published"
+    statements_of(
+        connection,
+        [
+            "SET LOCAL statement_timeout = 30000",
+            "SET LOCAL lock_timeout = 15000",
+            "SELECT pg_advisory_xact_lock(CAST(%s AS bigint))",
+            'SELECT "revision", "sequencer", "ingestion_id"',
+            'INSERT INTO "knowledge"."chunks" (',
+            'INSERT INTO "knowledge"."ingested_objects" (',
+        ],
+    )
     assert connection.statements[3][0].endswith("FOR UPDATE")
     assert connection.events == ["commit", "close"]
+    # Nothing was published for this object before, so no row in the table is its to remove.
+    assert not any(sql.startswith("DELETE") for sql, _ in connection.statements)
+
+
+def test_a_replacement_deletes_only_the_rows_the_recorded_ingestion_wrote():
+    connection = Recorder(state_row=state_row("v1", "0A"))
+    assert store_over(connection).publish(publication()) == "published"
+    statements_of(
+        connection,
+        [
+            "SET LOCAL statement_timeout",
+            "SET LOCAL lock_timeout",
+            "SELECT pg_advisory_xact_lock",
+            'SELECT "revision", "sequencer", "ingestion_id"',
+            'DELETE FROM "knowledge"."chunks" WHERE',
+            'INSERT INTO "knowledge"."chunks" (',
+            'INSERT INTO "knowledge"."ingested_objects" (',
+        ],
+    )
     delete_sql, delete_values = connection.statements[4]
-    assert '"initiative_id" = %s' in delete_sql and '"embedding_profile" = %s' in delete_sql
-    assert delete_values == ("travel-platform", "architecture", PROFILE, None, HOSTILE, "a/b.md")
+    assert delete_sql == (
+        'DELETE FROM "knowledge"."chunks" WHERE "ingestion_id" = %s AND "initiative_id" = %s '
+        'AND "knowledge_source_id" = %s AND "embedding_profile" = %s'
+    )
+    # The recorded ingestion, in the recorded scope: not the document, path or repository.
+    assert delete_values == ("s3-old", "travel-platform", "architecture", PROFILE)
+    assert connection.events == ["commit", "close"]
 
 
 def test_every_value_is_a_bound_parameter_and_vectors_are_cast_not_spliced():
@@ -153,7 +184,7 @@ def test_every_value_is_a_bound_parameter_and_vectors_are_cast_not_spliced():
     text = "\n".join(sql for sql, _ in connection.statements)
     assert HOSTILE not in text and "DROP" not in text and "alpha" not in text
     assert "0.25" not in text and "travel-platform" not in text
-    insert_sql, values = connection.statements[5]
+    insert_sql, values = connection.statements[4]
     assert insert_sql.count("%s::vector") == 2 and insert_sql.count("%s") == 2 * 15
     assert HOSTILE in values and "[0.25,-1.0]" in values
 
@@ -161,7 +192,9 @@ def test_every_value_is_a_bound_parameter_and_vectors_are_cast_not_spliced():
 @pytest.mark.parametrize("relation", ['chunks"; DROP TABLE x; --', "a.b.c", "knowledge.", ""])
 def test_a_relation_that_is_not_a_plain_name_never_reaches_a_statement(relation):
     with pytest.raises(ValueError):
-        ingestion_store.delete_statement(relation, publication().identity)
+        ingestion_store.delete_statement(
+            PublishedState("v1", "0A", "s3-old", 1, relation, publication().identity)
+        )
     with pytest.raises(ValueError):
         ChunkLocation(relation)
 
@@ -182,15 +215,19 @@ def test_a_replay_or_an_older_event_writes_nothing():
         assert connection.events == ["rollback", "close"]
 
 
-def test_a_newer_revision_also_clears_chunks_left_under_a_previous_route():
-    connection = Recorder(state_row=state_row("v1", "0A", "legacy.chunks", "old/path.md"))
+def test_after_a_route_change_the_old_rows_are_removed_where_they_were_written():
+    row = (
+        "v1", "0A", "s3-old", 4, "legacy.chunks", "field-operations", "runbooks", None,
+        "old-document", "old/path.md",
+    )  # fmt: skip
+    connection = Recorder(state_row=row)
     assert store_over(connection).publish(publication()) == "published"
     deletes = [(sql, values) for sql, values in connection.statements if sql.startswith("DELETE")]
-    assert [sql.split(" WHERE")[0] for sql, _ in deletes] == [
-        'DELETE FROM "legacy"."chunks"',
-        'DELETE FROM "knowledge"."chunks"',
-    ]
-    assert deletes[0][1][-1] == "old/path.md"
+    # One delete, in the recorded relation and scope. The new location is only inserted into.
+    assert [sql.split(" WHERE")[0] for sql, _ in deletes] == ['DELETE FROM "legacy"."chunks"']
+    assert deletes[0][1] == ("s3-old", "field-operations", "runbooks", PROFILE)
+    insert = next(sql for sql, _ in connection.statements if sql.startswith("INSERT"))
+    assert insert.startswith('INSERT INTO "knowledge"."chunks" (')
 
 
 def test_a_failure_inside_the_transaction_rolls_back_and_keeps_driver_text_out():
@@ -361,12 +398,26 @@ def database():
 def world(database):
     database.run("DELETE FROM knowledge.chunks WHERE ingestion_id <> 'manual-1'")
     database.run("DELETE FROM knowledge.ingested_objects")
-    return IngestionWorld(
-        secret_store=database.secrets,
-        connect=plain_connect,
-        chunk_chars=400,
-        chunk_overlap_chars=40,
-    )
+    return postgres_world(database)
+
+
+def postgres_world(database, **config):
+    config = {"chunk_chars": 400, "chunk_overlap_chars": 40} | config
+    return IngestionWorld(secret_store=database.secrets, connect=plain_connect, **config)
+
+
+#: A second prefix that feeds the same logical source: two S3 keys, one document identity.
+ARCHIVE_PREFIX = "travel-platform/architecture-archive/"
+SHARED_SOURCE_ROUTES = [*ROUTES, {**ROUTES[0], "prefix": ARCHIVE_PREFIX}]
+ARCHIVE_KEY = ARCHIVE_PREFIX + "booking-confirmation.md"
+# A chunk loaded by other means with the same source, document, path and embedding profile.
+PRE_EXISTING = (
+    "INSERT INTO knowledge.chunks (initiative_id, knowledge_source_id, source_class, document_id, "
+    "path, revision, content_sha256, chunk_index, ingestion_id, ingested_at, embedding_profile, "
+    "content, embedding) VALUES ('travel-platform', 'architecture', 'design_document', "
+    "'booking-confirmation.md', 'booking-confirmation.md', 'by-hand', %s, 0, 'manual-2', now(), "
+    "'cohere-embed-v4-1024', 'loaded before ingestion existed', %s::vector)"
+)
 
 
 @postgres
@@ -514,6 +565,129 @@ def test_the_writer_can_only_replace_chunks_and_the_reader_stays_read_only(world
     ):
         assert refused("aidlc_reader", sql), sql
     assert not refused("aidlc_reader", "SELECT count(*) FROM knowledge.chunks")
+
+
+def owned(database, ingestion_id: str):
+    return database.run(
+        "SELECT chunk_index, revision, content FROM knowledge.chunks WHERE ingestion_id = %s "
+        "ORDER BY chunk_index",
+        (ingestion_id,),
+    )
+
+
+@postgres
+def test_objects_that_share_a_logical_identity_never_delete_each_other_s_chunks(database, world):
+    """Two keys under different prefixes of one source have the same document_id and path."""
+    world = postgres_world(database, routes=SHARED_SOURCE_ROUTES)
+    database.run(PRE_EXISTING, ("d" * 64, "[" + ",".join(["0.25"] * 1024) + "]"))
+    by_hand = owned(database, "manual-2")
+    assert len(by_hand) == 1
+
+    first = world.upload(DOCUMENT_KEY, DOCUMENT)
+    # A first publication preserves what was already in the table under the same identity.
+    assert owned(database, "manual-2") == by_hand
+    archive = world.upload(ARCHIVE_KEY, "# Archive\n\nthe archived copy\n")
+    first_id, archive_id = world.log[0]["ingestion_id"], world.log[1]["ingestion_id"]
+    first_rows, archive_rows = owned(database, first_id), owned(database, archive_id)
+    assert len(first_rows) >= 3 and [row[2] for row in archive_rows] == [
+        "# Archive\n\nthe archived copy"
+    ]
+    identity = "document_id = 'booking-confirmation.md' AND path = 'booking-confirmation.md'"
+    same_identity = database.run(
+        f"SELECT count(*), count(DISTINCT ingestion_id) FROM knowledge.chunks WHERE {identity} "
+        "AND knowledge_source_id = 'architecture' AND embedding_profile = 'cohere-embed-v4-1024'"
+    )
+    assert same_identity == [[len(first_rows) + 2, 3]]  # all three share one logical identity
+
+    # Updating the first object replaces its rows only.
+    updated = world.upload(DOCUMENT_KEY, "# Live\n\nthe updated live copy\n")
+    assert owned(database, first_id) == []
+    assert owned(database, world.log[-1]["ingestion_id"]) == [
+        [0, version_of(updated), "# Live\n\nthe updated live copy"]
+    ]
+    assert owned(database, archive_id) == archive_rows and owned(database, "manual-2") == by_hand
+
+    # And updating the other one leaves the first object's new rows alone.
+    live_id = world.log[-1]["ingestion_id"]
+    live_rows = owned(database, live_id)
+    world.upload(ARCHIVE_KEY, "# Archive\n\nthe archive, revised\n")
+    assert owned(database, archive_id) == []
+    assert [row[2] for row in owned(database, world.log[-1]["ingestion_id"])] == [
+        "# Archive\n\nthe archive, revised"
+    ]
+    assert owned(database, live_id) == live_rows and owned(database, "manual-2") == by_hand
+    assert version_of(first) != version_of(archive)
+    states = database.run(
+        "SELECT object_key, ingestion_id FROM knowledge.ingested_objects ORDER BY object_key"
+    )
+    assert len(states) == 2 and dict(states) == {
+        DOCUMENT_KEY: live_id,
+        ARCHIVE_KEY: world.log[-1]["ingestion_id"],
+    }
+    assert len(database.chunks("ingestion_id = 'manual-1'")) == 1
+
+
+@postgres
+def test_a_route_change_moves_only_that_object_s_rows_in_postgres(database, world):
+    world.upload(DOCUMENT_KEY, DOCUMENT)
+    other = world.upload(DOCUMENT_PREFIX + "other.md", "# Other\n\nanother document\n")
+    old_id, other_id = world.log[0]["ingestion_id"], world.log[1]["ingestion_id"]
+    assert len(owned(database, old_id)) >= 3
+    # The same prefix is reconfigured to feed the code source instead.
+    rerouted = postgres_world(
+        database,
+        routes=[
+            {
+                "prefix": DOCUMENT_PREFIX,
+                "initiative_id": "travel-platform",
+                "knowledge_source_id": "codebase",
+                "source_class": "code",
+                "repository": "travel-api",
+            }
+        ],
+    )
+    rerouted.s3._clock = 100  # a later event for the same key
+    moved = rerouted.upload(DOCUMENT_KEY, "# Moved\n\nnow under the code source\n")
+    assert rerouted.log[-1]["outcome"] == "published"
+    assert owned(database, old_id) == []  # removed from the source it was published to
+    rows = database.run(
+        "SELECT knowledge_source_id, repository, document_id, revision, content FROM "
+        "knowledge.chunks WHERE path = 'booking-confirmation.md' AND ingestion_id LIKE 's3-%%'"
+    )
+    assert rows == [
+        ["codebase", "travel-api", None, version_of(moved), "# Moved\n\nnow under the code source"]
+    ]
+    # The object that was not re-uploaded keeps its rows under the old route.
+    assert owned(database, other_id) == [[0, version_of(other), "# Other\n\nanother document"]]
+    state = database.run(
+        "SELECT knowledge_source_id, repository, document_id FROM knowledge.ingested_objects "
+        "WHERE object_key = %s",
+        (DOCUMENT_KEY,),
+    )
+    assert state == [["codebase", "travel-api", None]]
+
+
+@postgres
+def test_the_documented_manual_removal_takes_only_the_object_s_own_rows(database, world):
+    world = postgres_world(database, routes=SHARED_SOURCE_ROUTES)
+    database.run(PRE_EXISTING, ("d" * 64, "[" + ",".join(["0.25"] * 1024) + "]"))
+    world.upload(DOCUMENT_KEY, DOCUMENT)
+    world.upload(ARCHIVE_KEY, "# Archive\n\nthe archived copy\n")
+    removed_id, kept_id = world.log[0]["ingestion_id"], world.log[1]["ingestion_id"]
+    runbook = (ROOT / "docs/operations/knowledge-ingestion.md").read_text()
+    block = runbook.split("```sql\nDELETE FROM knowledge.chunks AS c")[1].split("```")[0]
+    statements = ("DELETE FROM knowledge.chunks AS c" + block).replace("<intake bucket>", BUCKET)
+    first, second = (part.strip() for part in statements.split(";") if part.strip())
+    database.run("BEGIN")
+    database.run(first)
+    database.run(second)
+    database.run("COMMIT")
+    assert owned(database, removed_id) == []
+    assert len(owned(database, kept_id)) == 1 and len(owned(database, "manual-2")) == 1
+    assert database.run("SELECT object_key FROM knowledge.ingested_objects") == [[ARCHIVE_KEY]]
+    # With both gone, the same version can be delivered again and is published afresh.
+    record = world.s3.put(DOCUMENT_KEY, DOCUMENT)
+    assert world.deliver(record)["outcomes"] == {"published": 1}
 
 
 class QueryEmbedder:

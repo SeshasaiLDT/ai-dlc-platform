@@ -97,8 +97,10 @@ Both documented response shapes are accepted: `{"embeddings": {"float": [[...]]}
 
 1. take an advisory lock for the object and profile and lock its row;
 2. compare with the row: the same version ID is a **duplicate**; a sequencer that is not newer is **superseded**; both write nothing;
-3. otherwise delete the source's chunks, insert the complete new set and update the row;
+3. otherwise delete the rows this object's previous publication wrote, insert the complete new set and update the row;
 4. commit.
+
+The delete in step 3 is scoped to ownership, not to the logical source. It removes only rows whose `ingestion_id` is the one recorded for this bucket, key and profile, in the table and scope recorded with it. A first publication of an object deletes nothing. Chunks written by a different S3 object are never removed, even when two prefixes feed one logical source and both objects end up with the same `document_id` and `path`, and neither are chunks that were loaded into the table by other means. When a route is reconfigured, the next version of an object is written to the new source and its old rows are removed from the old one.
 
 So replaying an object version, or delivering it twice at once, leaves one set of chunks; an older event arriving late never replaces a newer revision; and a failure at any point rolls back, leaving the previously published revision in place. Readers see the old set or the new set, never a mixture. S3 sequencers are compared only between events of the same key, as S3 defines them. Bedrock is called before the transaction starts, never inside it.
 
@@ -117,18 +119,27 @@ Rejection reasons: `unknown_bucket`, `unknown_route`, `invalid_object_path`, `un
 
 The function is subscribed to `ObjectCreated` only. Deleting an object, or one of its versions, from the intake bucket **does not remove its chunks**: they stay retrievable, attributed to the version ID they were cut from. This is deliberate for a first version: a delete marker is easy to create by accident, and removal from the index should be a decision.
 
-To remove a source from the index, an operator deletes its chunks and its state row together, through the RDS Data API with the master secret's ARN, as `scripts/deploy/platform.sh database` does:
+To remove an object from the index, an operator deletes the rows its recorded ingestion owns and its state row together, in one transaction, through the RDS Data API with the master secret's ARN (`begin-transaction`, two `execute-statement` calls with the transaction ID, `commit-transaction`):
 
 ```sql
-BEGIN;
-DELETE FROM knowledge.chunks
- WHERE initiative_id = 'travel-platform' AND knowledge_source_id = 'architecture'
-   AND embedding_profile = 'cohere-embed-v4-1024' AND document_id = 'booking-confirmation.md';
+DELETE FROM knowledge.chunks AS c
+ USING knowledge.ingested_objects AS o
+ WHERE o.bucket = '<intake bucket>'
+   AND o.object_key = 'travel-platform/architecture/booking-confirmation.md'
+   AND o.embedding_profile = 'cohere-embed-v4-1024'
+   AND o.chunk_relation = 'knowledge.chunks'
+   AND c.ingestion_id = o.ingestion_id
+   AND c.initiative_id = o.initiative_id
+   AND c.knowledge_source_id = o.knowledge_source_id
+   AND c.embedding_profile = o.embedding_profile;
+
 DELETE FROM knowledge.ingested_objects
- WHERE object_key = 'travel-platform/architecture/booking-confirmation.md'
+ WHERE bucket = '<intake bucket>'
+   AND object_key = 'travel-platform/architecture/booking-confirmation.md'
    AND embedding_profile = 'cohere-embed-v4-1024';
-COMMIT;
 ```
+
+The first statement removes exactly the rows that object's current publication wrote, which is what the function itself would remove on the next revision. Do not delete by `document_id` or `path`: another object, or rows loaded by other means, can share them. Run the statements in this order, since the first reads the row the second removes.
 
 Delete both: with the state row left behind, re-delivering the same version would be reported as a duplicate and write nothing. Uploading the object again afterwards ingests it as a new version. Keep noncurrent versions in the intake bucket for as long as their chunks are published, so a cited revision can still be read.
 
@@ -155,14 +166,27 @@ export AIDLC_SEED=$PWD/configs/deployments/dev.yaml
 
 1. **Model access.** Enable Cohere Embed v4 for the account in `us-east-1` in the Bedrock console.
 2. **Configure.** Append the settings in `infrastructure/terraform/platform/ingestion.dev.tfvars.example` to `infrastructure/terraform/platform/dev.tfvars`. The routes must match the dev seed, `configs/deployments/dev.yaml`: `travel-platform` with enabled knowledge sources `architecture` and `codebase`, both bound to `shared-vector`, and repository `travel-api`.
-3. **Foundation.** `scripts/deploy/platform.sh plan <deployed build SHA>` and review. Expect only additions: the intake bucket and its controls, the `ingestion` image repository, an empty writer secret, a security group and its rules, the function's role, the failure queue, a log group and two alarms. No function yet. Then `apply`. Always name the deployed build, or the plan would remove the running workloads.
-4. **Database.** `scripts/deploy/platform.sh database`. It applies `infrastructure/database/knowledge.sql` and `infrastructure/database/knowledge-ingestion.sql` (additive; `knowledge.chunks` is not altered), then sets and stores a new password for the writer **and for the reader**. Agents pick the new reader password up on their next rejected connection.
-5. **Image.** After this change is on `develop`: `scripts/deploy/platform.sh images` from that commit. It now also builds and publishes the ingestion image and records its digest in the build.
-6. **Function.** `scripts/deploy/platform.sh plan <new build SHA>`, review, `apply`. Expect the function, its invoke configuration, the S3 permission and the bucket notification, plus the usual image changes of a new build.
+3. **Foundation plan.** Which command depends on what Terraform has deployed. Check with `terraform -chdir=infrastructure/terraform/platform output -raw build_id`.
 
-Rollback: plan and apply the previous build. A build published before this change has no ingestion digest, so that plan removes the function and the notification; `apply` refuses it unless `AIDLC_ALLOW_DESTROY=1`. Uploads made while the function is absent are not ingested later. The table, the role and the published chunks are unaffected.
+   - **`dev` today: foundation only.** The dev foundation exists and the knowledge schema was applied, but no application build has been deployed, so `build_id` is `unknown` and there is no build SHA to name. Plan without a build argument:
+
+     ```sh
+     scripts/deploy/platform.sh init
+     scripts/deploy/platform.sh plan
+     ```
+
+   - **An environment that already runs a build.** Name the deployed build, or the plan would remove the control plane and every agent: `scripts/deploy/platform.sh plan <deployed build SHA>`.
+
+   Review the plan before applying. It must show **zero resources to destroy and none to replace**; `plan` prints anything it would destroy or replace, and `apply` refuses such a plan. Confirm in particular that the Aurora cluster and its instance, the VPC and endpoints, the KMS key, the existing buckets, the Cognito pool and the existing secret containers are unchanged or absent from the plan. The additions to expect are the intake bucket and its controls, the `ingestion` image repository, an empty writer secret, the ingestion security group and its rules on the database and endpoint groups, the function's role and policy, the failure queue, a log group, a metric filter and two alarms. There is no function yet. The only in-place changes that can appear are the `Purpose` tags of the console and artifact buckets and the observability stack's template, and only if the environment was applied before the foundation fixes in this change; an environment already applied with them shows neither. If anything else is changed, or anything is destroyed, stop and do not apply. Then `scripts/deploy/platform.sh apply`.
+4. **Database.** `scripts/deploy/platform.sh database`, after step 3 has created the writer secret. It does three things: applies `infrastructure/database/knowledge.sql` and then `infrastructure/database/knowledge-ingestion.sql`, which is additive (a new state table and the writer role; `knowledge.chunks` and its rows and indexes are not altered); sets a new password on `aidlc_ingest_writer` and stores it in the writer secret; and **rotates the reader credential**, setting a new password on `aidlc_reader` and storing it in the knowledge connection secret. Running agents pick the new reader password up on their next rejected connection. Run before step 3, the command still applies the migration but reports that ingestion is not configured and leaves the writer without a credential.
+5. **Image.** After this change is on `develop`: `scripts/deploy/platform.sh images` from that commit. It builds and publishes the control-plane, agent and ingestion images and records all three digests in the build.
+6. **Function.** `scripts/deploy/platform.sh plan <new build SHA>`, review, `apply`. Expect the ingestion function, its invoke configuration, the S3 permission and the bucket notification. On `dev` this is also the first application build, so the same plan creates the control plane and the five agent runtimes: a build record always carries all three image digests.
+
+Rollback: plan and apply the previous build (on `dev`, where there is none, a plan without a build). A build published before this change has no ingestion digest, so that plan removes the function and the notification; `apply` refuses it unless `AIDLC_ALLOW_DESTROY=1`. Uploads made while the function is absent are not ingested later. The table, the role and the published chunks are unaffected.
 
 ## Verifying with the samples
+
+Ingestion is verified with SQL: the uploads, the log lines and the rows below need nothing but this function. The browser Investigation test at the end is a separate step that also needs the agents' Cohere `search_query` embedder, which is not part of this change.
 
 ```sh
 STACK=infrastructure/terraform/platform
@@ -199,7 +223,7 @@ Upload the document again unchanged: a new version replaces the row (same conten
 
 ### Asking the Investigation agent
 
-This step needs the query embedder described under [Prerequisites](#prerequisites-and-open-items) to be deployed. The sample document has one known answer.
+This step cannot pass yet. It needs the separate Cohere `search_query` change described under [Prerequisites](#prerequisites-and-open-items) to be merged and deployed with the agents; until then, stop after the SQL checks above. The sample document has one known answer.
 
 Sign in to the dev console as a member of `travel-platform` with the `developer` role, create a workspace and ask for an investigation:
 
@@ -213,7 +237,7 @@ If the agent reports insufficient evidence, check in order: the rows exist under
 
 | | Item |
 | --- | --- |
-| **E2E dependency** | **Cohere query embedder.** `BedrockEmbedder` in `src/ai_dlc/adapters/knowledge/pgvector.py` sends the Amazon Titan request body (`inputText`, `dimensions`, `normalize`) whatever `embedding_model_id` is. With `embedding_model_id = "cohere.embed-v4:0"`, which the dev variables already set, Bedrock rejects that body, so retrieval fails before it reaches the database. Agents need an embedder that sends `{"texts": [query], "input_type": "search_query", "embedding_types": ["float"], "output_dimension": 1024}` under profile `cohere-embed-v4-1024`. It is a separate change to the agents; this function does not include it. Until then ingestion works and the rows can be verified with SQL, but the Investigation question cannot be answered from them. |
+| **E2E dependency** | **Cohere query embedder.** `BedrockEmbedder` in `src/ai_dlc/adapters/knowledge/pgvector.py` sends the Amazon Titan request body (`inputText`, `dimensions`, `normalize`) whatever `embedding_model_id` is. With `embedding_model_id = "cohere.embed-v4:0"`, which the dev variables already set, Bedrock rejects that body, so retrieval fails before it reaches the database. Agents need an embedder that sends `{"texts": [query], "input_type": "search_query", "embedding_types": ["float"], "output_dimension": 1024}` under profile `cohere-embed-v4-1024`. It is a separate change to the agents; this function does not include it, and neither does hybrid lexical and vector retrieval. Until then ingestion works and the rows can be verified with SQL, but the Investigation question cannot be answered from them. |
 | Prerequisite | Bedrock model access for Cohere Embed v4 in `us-east-1`. If the account reaches the model only through an inference profile, set `ingestion_embedding_model_id` to the profile ID and `ingestion_model_resource_arns` to the profile and model ARNs. Whether direct invocation of `cohere.embed-v4:0` is enabled in the dev account has not been checked. |
 | Prerequisite | A Lambda concurrency quota of at least 14 in the account, or `ingestion_reserved_concurrency = -1`. Lambda refuses a reservation that leaves fewer than 10 unreserved executions, and a new account's quota can be 10. |
 | Prerequisite | The dev seed defines the two routes' sources, bindings and repository (it does today, as `configs/deployments/staging.example.yaml` does). |

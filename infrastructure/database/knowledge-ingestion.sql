@@ -9,8 +9,9 @@
 -- One row per ingested object and embedding profile: the revision that is published now.
 -- The ingestion transaction locks this row, compares S3 sequencers (only ever for the same
 -- bucket and key, which is the primary key), and replaces the object's chunks and this row
--- together. The identity columns record which chunks belong to the object, so a later
--- revision can remove them even if the route configuration has changed since.
+-- together. ingestion_id names exactly the rows that publication wrote; chunk_relation and the
+-- scope columns record where. A later revision deletes those rows and no others, even if the
+-- route configuration has changed since, and a first publication deletes nothing.
 
 CREATE TABLE IF NOT EXISTS knowledge.ingested_objects (
     bucket              text        NOT NULL,
