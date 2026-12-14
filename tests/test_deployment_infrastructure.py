@@ -195,6 +195,63 @@ def test_the_deploy_script_cannot_apply_without_a_reviewed_plan_and_confirmation
     assert "set -euo pipefail" in script and "set -x" not in script
 
 
+# -- values AWS validates only at apply time -----------------------------------------------------
+
+#: What S3 accepts in a tag value: letters, digits, spaces and + - = . _ : / @.
+_TAG_VALUE = re.compile(r"[A-Za-z0-9 +\-=._:/@]{1,256}")
+
+
+def test_every_evaluated_bucket_purpose_is_a_valid_s3_tag_value():
+    """A comma, an apostrophe or a parenthesis passes `terraform validate` and fails the apply."""
+    storage = TERRAFORM["storage.tf"]
+    assert "tags          = { Purpose = each.value }" in storage
+    block = storage.split("buckets = merge(")[1].split("\n  )")[0]
+    aliases = re.search(
+        r'variable "artifact_bucket_aliases" \{.*?default\s*=\s*\[(.*?)\]',
+        TERRAFORM["variables.tf"],
+        re.S,
+    ).group(1)
+    aliases = [*re.findall(r'"([^"]+)"', aliases), "team-a.reports_2"]
+    purposes: dict[str, str] = {}
+    for key, value in re.findall(r'^\s+(\w+)\s*=\s*"([^"]*)"\s*$', block, re.M):
+        purposes[key] = value
+    template = re.search(r'"artifact-\$\{alias\}" => "([^"]*)"', block).group(1)
+    assert "${alias}" in template
+    for alias in aliases:
+        purposes[f"artifact-{alias}"] = template.replace("${alias}", alias)
+    purposes["intake"] = re.search(r'\{ intake = "([^"]*)" \}', block).group(1)
+    assert {"ui", "payload", "config", "audit", "artifact-artifacts", "intake"} <= set(purposes)
+    # Nothing in the block was skipped: every quoted value was evaluated above.
+    assert block.count(' = "') + block.count(' => "') == len(purposes) - len(aliases) + 1
+    for key, value in purposes.items():
+        assert "${" not in value and _TAG_VALUE.fullmatch(value), (key, value)
+    for rejected in ("console build, served", "artifact store 'artifacts'", "intake (code)"):
+        assert _TAG_VALUE.fullmatch(rejected) is None
+
+
+def test_the_dashboard_terraform_deploys_gives_every_search_expression_its_own_array():
+    """CloudWatch rejects a bare expression object in `metrics`; each row must be an array."""
+    template = json.loads((ROOT / "infrastructure/observability/alarms.json").read_text())
+    assert 'file("${local.templates}/observability/alarms.json")' in ALL
+    (dashboard,) = (
+        item for item in template["Resources"].values()
+        if item["Type"] == "AWS::CloudWatch::Dashboard"
+    )  # fmt: skip
+    body = json.loads(dashboard["Properties"]["DashboardBody"]["Fn::Sub"])
+    searches = 0
+    for widget in body["widgets"]:
+        for row in widget["properties"].get("metrics", ()):
+            assert isinstance(row, list) and row, widget["properties"].get("title")
+            for cell in row:
+                if isinstance(cell, dict) and "expression" in cell:
+                    assert row == [cell], "one expression object per row"
+                    searches += "SEARCH(" in cell["expression"]
+    assert searches >= 5
+    assert '"metrics":[{' not in dashboard["Properties"]["DashboardBody"]["Fn::Sub"]
+    standalone = json.loads((ROOT / "infrastructure/observability/dashboard.json").read_text())
+    assert standalone == body
+
+
 # -- knowledge ingestion -------------------------------------------------------------------------
 
 

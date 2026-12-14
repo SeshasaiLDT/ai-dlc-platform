@@ -30,13 +30,15 @@ def _search(name: str, by: tuple[str, ...], stat: str, where: dict[str, str] | N
     filters = "".join(f' {key}="{value}"' for key, value in (where or {}).items())
     schema = ",".join(by)
     return [
-        {
-            "expression": (
-                f"SEARCH('{{{NAMESPACE},{schema}}} MetricName=\"{name}\"{filters}', "
-                f"'{stat}', {PERIOD})"
-            ),
-            "label": name,
-        }
+        [
+            {
+                "expression": (
+                    f"SEARCH('{{{NAMESPACE},{schema}}} MetricName=\"{name}\"{filters}', "
+                    f"'{stat}', {PERIOD})"
+                ),
+                "label": name,
+            }
+        ]
     ]
 
 
