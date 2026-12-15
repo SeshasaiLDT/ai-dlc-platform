@@ -41,7 +41,7 @@ from ai_dlc.application.knowledge.hybrid import (
     validated_ranking,
 )
 from ai_dlc.application.knowledge.service import KnowledgeService, PhysicalQuery
-from ai_dlc.application.resource_bindings.models import KnowledgeIsolation
+from ai_dlc.application.resource_bindings.models import KnowledgeIsolation, ResourceType
 from ai_dlc.deployment.config import DeploymentConfigError, load_config
 
 INITIATIVE = "travel-platform"
@@ -472,12 +472,11 @@ def test_overlapping_stalled_embeddings_leave_lexical_search_available_within_th
         assert elapsed < budget + 0.5
     # First wave: two embeddings run, one waits; all three are abandoned at the deadline.
     assert Counter(reasons for _, reasons, _ in first) == {("semantic_timeout",): 3}
-    # Second wave: both workers are still stuck. One request takes the waiting place the first
-    # wave gave back; the other two are refused without waiting.
-    assert Counter(reasons for _, reasons, _ in second) == {
-        ("semantic_timeout",): 1,
-        ("semantic_busy",): 2,
-    }
+    # Second wave: both workers are still stuck, and the request the first wave abandoned in
+    # the waiting place is still there until a worker removes it. All three are refused at once.
+    assert Counter(reasons for _, reasons, _ in second) == {("semantic_busy",): 3}
+    assert max(elapsed for _, _, elapsed in second) < budget
+    assert retriever._stages["semantic"].held == 3 and retriever._stages["lexical"].held == 0
     assert len(store.embeddings) == 2  # only the two workers ever started an embedding
     assert len(store.seen["lexical"]) == 6
 
@@ -514,6 +513,127 @@ def test_work_that_waited_past_its_deadline_is_never_started():
     assert calls == ["stuck"]
     # Both places are free again.
     assert pool.submit(Deadline(10.0, lambda: now[0]), lambda: "next").result(5)[0] == "next"
+
+
+def test_abandoned_work_behind_a_stalled_worker_keeps_its_place_until_a_worker_removes_it():
+    """One worker, stalled, and one waiting place: a hundred requests come, time out and go.
+
+    Cancelling waiting work does not take it off the executor's queue, so it must not free its
+    place either. Otherwise every abandoned request would let one more be queued behind the
+    same stalled worker.
+    """
+    now = [0.0]
+    pool = StagePool("semantic", workers=1, queue=1, clock=lambda: now[0])
+    queue = pool._pool._work_queue  # what the executor actually holds
+    release, entered, calls = threading.Event(), threading.Event(), []
+
+    def stuck():
+        calls.append("stuck")
+        entered.set()
+        release.wait(30)
+
+    running = pool.submit(Deadline(1000.0, lambda: now[0]), stuck)
+    assert entered.wait(5)
+    outcomes, abandoned = Counter(), []
+    for attempt in range(100):
+        now[0] += 1.0
+        try:
+            waiting = pool.submit(
+                Deadline(now[0] + 0.5, lambda: now[0]),
+                lambda attempt=attempt: calls.append(f"stale-{attempt}"),
+            )
+        except StageBusy:
+            outcomes["busy"] += 1
+        else:
+            outcomes["admitted"] += 1
+            abandoned.append(waiting)
+            if attempt % 2 == 0:
+                assert waiting.cancel()  # the request stopped waiting, as on a timeout
+        # Never more than the one waiting place, in the pool's count and in the real queue.
+        assert pool.held == 2 and queue.qsize() == 1
+    # Only the first was admitted. Every other one was refused at once.
+    assert outcomes == {"admitted": 1, "busy": 99}
+
+    release.set()
+    running.result(5)
+    for _ in range(500):  # the worker takes the abandoned item off the queue and discards it
+        if pool.held == 0:
+            break
+        time.sleep(0.01)
+    assert pool.held == 0 and queue.qsize() == 0
+    assert calls == ["stuck"]  # nothing abandoned was ever called
+    assert abandoned[0].cancelled()
+
+    # The same again with work that nobody cancelled but whose deadline passed while it waited.
+    release.clear()
+    entered.clear()
+    running = pool.submit(Deadline(now[0] + 1000.0, lambda: now[0]), stuck)
+    assert entered.wait(5)
+    expiring = pool.submit(Deadline(now[0] + 0.5, lambda: now[0]), lambda: calls.append("late"))
+    for _ in range(100):
+        now[0] += 1.0
+        with pytest.raises(StageBusy):
+            pool.submit(Deadline(now[0] + 0.5, lambda: now[0]), lambda: calls.append("extra"))
+        assert pool.held == 2 and queue.qsize() == 1
+    release.set()
+    running.result(5)
+    with pytest.raises(StageExpired):
+        expiring.result(5)
+    assert calls == ["stuck", "stuck"]
+
+    # Each place was given back exactly once: full capacity again, and not one place more.
+    for _ in range(500):
+        if pool.held == 0:
+            break
+        time.sleep(0.01)
+    release.clear()
+    entered.clear()
+    again = pool.submit(Deadline(now[0] + 1000.0, lambda: now[0]), stuck)
+    assert entered.wait(5)
+    queued = pool.submit(Deadline(now[0] + 1000.0, lambda: now[0]), lambda: "ran")
+    with pytest.raises(StageBusy):
+        pool.submit(Deadline(now[0] + 1000.0, lambda: now[0]), lambda: "over capacity")
+    release.set()
+    again.result(5)
+    assert queued.result(5)[0] == "ran"
+
+
+def test_repeated_request_timeouts_behind_a_stalled_embedding_do_not_grow_the_backlog():
+    store = Stalling()
+    retriever = HybridRetriever(
+        store,
+        None,
+        HybridSettings(
+            budget_ms=500, rerank_timeout_ms=400, lexical_timeout_ms=400,
+            embedding_timeout_ms=400, stage_workers=1, stage_queue=1,
+        ),
+    )  # fmt: skip
+    semantic = retriever._stages["semantic"]
+    seen = []
+    for _ in range(12):
+        trace = RetrievalTrace(initiative_id=INITIATIVE, mode=retriever.mode)
+        request = RetrievalRequest(initiative_id=INITIATIVE, sources=("architecture",), query="q")
+        chunks = retriever.retrieve(
+            request, [("architecture", query())], check=KnowledgeService._checked, trace=trace
+        )
+        assert names(chunks) == ["l"]
+        seen.append(trace.degraded[0])
+        assert semantic.held <= 2 and semantic._pool._work_queue.qsize() <= 1
+    # One ran and one waited, each until its request's deadline; the rest were refused at once.
+    assert seen == ["semantic_timeout"] * 2 + ["semantic_busy"] * 10
+    assert len(store.embeddings) == 1
+    store.release.set()
+    for _ in range(500):
+        if semantic.held == 0:
+            break
+        time.sleep(0.01)
+    assert semantic.held == 0 and len(store.embeddings) == 1  # the abandoned one never started
+    trace = RetrievalTrace(initiative_id=INITIATIVE, mode=retriever.mode)
+    request = RetrievalRequest(initiative_id=INITIATIVE, sources=("architecture",), query="q")
+    chunks = retriever.retrieve(
+        request, [("architecture", query())], check=KnowledgeService._checked, trace=trace
+    )
+    assert names(chunks) == ["l", "s"] and trace.degraded == []
 
 
 def test_a_stalled_reranker_fills_only_its_own_stage():
@@ -613,6 +733,112 @@ def test_an_expired_request_starts_no_embedding_connection_or_statement():
     rows.statements.clear()
     search.search(queries[0])
     assert "SET LOCAL statement_timeout = 8000" in rows.statements
+
+
+class SlowSecrets:
+    """The real ``ConnectionSecrets`` over a store whose every read takes time on the clock."""
+
+    def __init__(self, clock, *, read_takes=0.0, rotate=False):
+        from ai_dlc.application.secrets import ConnectionSecrets
+        from ai_dlc.application.secrets.models import StoredSecret
+
+        self.clock, self.read_takes, self.rotate, self.reads = clock, read_takes, rotate, 0
+        self._stored = StoredSecret
+        self.secrets = ConnectionSecrets(self, environment="dev", ttl_seconds=10_000)
+
+    def get(self, name):
+        self.reads += 1
+        self.clock[0] += self.read_takes
+        version = f"v{self.reads}" if self.rotate else "v1"
+        document = {"username": "aidlc_reader", "password": version, "host": "db", "dbname": "k"}
+        return self._stored(json.dumps(document), version)
+
+
+class Connections:
+    """A driver double: counts what is opened, sent and closed, and can be slow or refuse."""
+
+    def __init__(self, clock, *, connect_takes=0.0, reject_first=False):
+        self.clock, self.connect_takes, self.reject_first = clock, connect_takes, reject_first
+        self.attempts, self.opened, self.closed, self.statements = 0, 0, 0, []
+
+    def connect(self, secret):
+        from ai_dlc.application.secrets import CredentialRejected
+
+        self.attempts += 1
+        self.clock[0] += self.connect_takes
+        if self.reject_first and self.attempts == 1:
+            raise CredentialRejected
+        self.opened += 1
+        return self
+
+    def cursor(self):
+        return self
+
+    def execute(self, sql, parameters=()):
+        self.statements.append(sql)
+
+    def fetchall(self):
+        return []
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.mark.parametrize("leg", ["semantic", "lexical"])
+def test_a_slow_secret_lookup_leaves_no_time_and_no_connection_is_opened(leg):
+    now = [0.0]
+    store, driver = SlowSecrets(now, read_takes=0.7), Connections(now)
+    search = PgVectorSearch(store.secrets, Embedding(), driver.connect)
+    with pytest.raises(StageExpired):
+        getattr(search, leg)([query()], deadline=Deadline(0.5, lambda: now[0]))
+    assert store.reads == 1  # the secret was read, and that used up the budget
+    assert (driver.attempts, driver.opened, driver.statements) == (0, 0, [])
+    # With time to spare the same path connects, runs and closes.
+    getattr(search, leg)([query()], deadline=Deadline(now[0] + 5.0, lambda: now[0]))
+    assert (driver.opened, driver.closed) == (1, 1) and driver.statements
+
+
+@pytest.mark.parametrize("leg", ["semantic", "lexical"])
+def test_a_slow_credential_refresh_leaves_no_time_for_a_second_connection(leg):
+    now = [0.0]
+    store = SlowSecrets(now, read_takes=0.0, rotate=True)
+    driver = Connections(now, reject_first=True)
+    search = PgVectorSearch(store.secrets, Embedding(), driver.connect)
+    store.secrets.resolve(  # the cached credential the database is about to reject
+        ResourceType.KNOWLEDGE, "shared-vector", initiative_id=INITIATIVE
+    )
+    store.read_takes = 0.7  # re-reading the rotated secret is slow
+    with pytest.raises(StageExpired):
+        getattr(search, leg)([query()], deadline=Deadline(0.5, lambda: now[0]))
+    assert store.reads == 2  # the cached version was rejected and the new one was read
+    # The rejected attempt was the only one: nothing connects with the fresh credential.
+    assert (driver.attempts, driver.opened, driver.statements) == (1, 0, [])
+    # With time to spare the rotation path works: rejected once, then connected with the new one.
+    now[0], store.read_takes, driver.attempts = 0.0, 0.0, 0
+    fresh = SlowSecrets(now, rotate=True)
+    search = PgVectorSearch(fresh.secrets, Embedding(), driver.connect)
+    fresh.secrets.resolve(ResourceType.KNOWLEDGE, "shared-vector", initiative_id=INITIATIVE)
+    getattr(search, leg)([query()], deadline=Deadline(5.0, lambda: now[0]))
+    assert (driver.attempts, driver.opened, driver.closed) == (2, 1, 1) and driver.statements
+
+
+@pytest.mark.parametrize("leg", ["semantic", "lexical"])
+def test_a_connection_that_used_up_the_budget_is_closed_without_a_statement(leg):
+    now = [0.0]
+    store, driver = SlowSecrets(now), Connections(now, connect_takes=0.7)
+    search = PgVectorSearch(store.secrets, Embedding(), driver.connect)
+    with pytest.raises(StageExpired):
+        getattr(search, leg)([query()], deadline=Deadline(0.5, lambda: now[0]))
+    assert (driver.opened, driver.closed) == (1, 1)  # opened too late, and closed
+    assert driver.statements == []  # not even the transaction settings were sent
+    # A connection that leaves time gets a statement timeout of what is left.
+    driver.connect_takes = 0.2
+    getattr(search, leg)([query()], deadline=Deadline(now[0] + 0.5, lambda: now[0]))
+    assert (driver.opened, driver.closed) == (2, 2)
+    assert "SET LOCAL statement_timeout = 300" in driver.statements
 
 
 def test_the_deadline_is_handed_to_both_search_legs():

@@ -365,7 +365,7 @@ class PgVectorSearch:
         if lexical:
             options["lexical"] = True
         if deadline is not None:
-            deadline.check()  # no secret read and no connection for a request that has gone
+            deadline.check()  # no secret is read for a request that has gone
             options["deadline"] = deadline
 
         def use(secret: ConnectionSecret) -> list[tuple]:
@@ -393,17 +393,21 @@ class PgVectorSearch:
         lexical: bool = False,
         deadline: Deadline | None = None,
     ) -> list[tuple]:
+        timeout = self._lexical_timeout if lexical else self._timeout
+        if deadline is not None:
+            # Reading the secret, or re-reading it after a rejected credential, took time.
+            deadline.check()
         connection = self._connect(secret)
         try:
+            if deadline is not None:
+                # So did connecting. Nothing is sent on a connection the request cannot wait
+                # for, and the statement gets what is left and no more.
+                deadline.check()
+                timeout = max(1, min(timeout, int(deadline.remaining() * 1000)))
             cursor = connection.cursor()
             # Read-only, bounded, and (pgvector >= 0.8) keeps scanning the index until enough
             # rows pass the filters instead of returning a short page.
             cursor.execute("SET TRANSACTION READ ONLY")
-            timeout = self._lexical_timeout if lexical else self._timeout
-            if deadline is not None:
-                # Connecting took time: the statement gets what is left, and nothing if none is.
-                deadline.check()
-                timeout = max(1, min(timeout, int(deadline.remaining() * 1000)))
             cursor.execute(f"SET LOCAL statement_timeout = {timeout}")
             if self._iterative and not lexical:
                 cursor.execute("SET LOCAL hnsw.iterative_scan = strict_order")

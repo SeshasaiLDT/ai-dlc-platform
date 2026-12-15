@@ -28,7 +28,9 @@ stalled stage can hold on to:
 * each stage (semantic, lexical, rerank) has its own ``StagePool``: a fixed number of workers
   and of waiting places. A stage that is full refuses new work at once (``*_busy``) instead of
   queueing it, and stalled embeddings can never occupy a worker a lexical search needs;
-* work that waited in a pool past its deadline is dropped when a worker reaches it, unstarted.
+* work that waited in a pool past its deadline, or that its request gave up on, is dropped
+  unstarted when a worker reaches it, and keeps its waiting place until then: abandoning work
+  never makes room for more behind a stalled worker.
 """
 
 from __future__ import annotations
@@ -137,34 +139,69 @@ class ScopeDegraded:
 class StagePool:
     """One stage's capacity: ``workers`` running calls and ``queue`` waiting ones, no more.
 
-    Admission never blocks. Work that is still waiting when its deadline passes is not started:
-    the worker that reaches it raises ``StageExpired`` instead of calling it.
+    A place is taken when work is admitted and given back by the worker that takes the work off
+    the executor's queue, once, whether it then runs it, finds it cancelled, or finds its
+    deadline passed. Cancelling waiting work therefore frees nothing until a worker has removed
+    it, so the places in use always equal what the executor is running or still holds queued.
+    The executor never sees a cancelled future of its own, so it can retain nothing extra.
+
+    Admission never blocks. Work that is cancelled or past its deadline when a worker reaches
+    it is discarded without being called.
     """
 
     def __init__(
         self, name: str, workers: int, queue: int, clock: Callable[[], float] = time.monotonic
     ) -> None:
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"knowledge-{name}")
-        self._places = threading.BoundedSemaphore(workers + queue)
+        self._capacity = workers + queue
+        self._places = threading.BoundedSemaphore(self._capacity)
+        self._held, self._lock = 0, threading.Lock()
         self._clock = clock
 
+    @property
+    def held(self) -> int:
+        """Places in use: calls that are running or waiting in the executor's queue."""
+        with self._lock:
+            return self._held
+
+    def _release(self) -> None:
+        with self._lock:
+            self._held -= 1
+        self._places.release()
+
     def submit(self, deadline: Deadline, call: Callable[[], object]) -> Future:
-        """A future of ``(result, milliseconds the call ran)``; ``StageBusy`` when full."""
+        """A future of ``(result, milliseconds the call ran)``; ``StageBusy`` when full.
+
+        Cancelling the future stops waiting work from ever being called. Its place stays taken
+        until a worker discards it.
+        """
         if not self._places.acquire(blocking=False):
             raise StageBusy
+        with self._lock:
+            self._held += 1
+        # The caller's future. The executor's own future is never exposed and never cancelled.
+        future: Future = Future()
 
-        def run():
-            deadline.check()
-            started = self._clock()
-            return call(), (self._clock() - started) * 1000.0
+        def work() -> None:
+            try:
+                if not future.set_running_or_notify_cancel():
+                    return  # cancelled while it waited
+                try:
+                    deadline.check()
+                    started = self._clock()
+                    result = call(), (self._clock() - started) * 1000.0
+                except BaseException as error:  # noqa: BLE001 - delivered through the future
+                    future.set_exception(error)
+                else:
+                    future.set_result(result)
+            finally:
+                self._release()
 
         try:
-            future = self._pool.submit(run)
+            self._pool.submit(work)
         except BaseException:
-            self._places.release()
+            self._release()
             raise
-        # Runs when the call ends and also when it is cancelled while still waiting.
-        future.add_done_callback(lambda _: self._places.release())
         return future
 
 
