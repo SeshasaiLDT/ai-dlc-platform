@@ -6,9 +6,10 @@
 #   init                  initialise Terraform against the environment's state bucket
 #   plan [build]          write a reviewable plan (tfplan) for a build; changes nothing
 #   apply                 apply the plan written by `plan`; asks for typed confirmation
-#   images                build both images from the checked-out develop commit and publish them
-#   database              apply the knowledge schema (vector and lexical search), backfill the
-#                         lexical columns, and set the read-only role's credential
+#   images                build the images from the checked-out develop commit and publish them
+#   database              apply the knowledge schema (vector search, ingestion and lexical
+#                         search), backfill the lexical columns, and set the reader and
+#                         writer credentials
 #   smoke                 read-only checks against the deployed environment
 #   builds                list published builds (for promotion and rollback)
 #
@@ -51,7 +52,7 @@ cmd_init() {
     -backend-config="use_lockfile=true"
 }
 
-# A build is a develop commit plus the two image digests published from it.
+# A build is a develop commit plus the image digests published from it.
 cmd_plan() {
   context
   [ -f "$TFVARS" ] || die "missing $TFVARS (copy staging.tfvars.example)"
@@ -112,10 +113,12 @@ cmd_images() {
   local sha; sha="$(git rev-parse HEAD)"
   git merge-base --is-ancestor "$sha" origin/develop || die "$sha is not on origin/develop"
 
-  local registry repositories control agent
+  local registry repositories control agent ingestion
   repositories="$(output image_repositories)"
   control="$(echo "$repositories" | python3 -c 'import json,sys; print(json.load(sys.stdin)["control-plane"])')"
   agent="$(echo "$repositories" | python3 -c 'import json,sys; print(json.load(sys.stdin)["agent"])')"
+  # Empty until the foundation has been applied with this repository in it.
+  ingestion="$(echo "$repositories" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ingestion", ""))')"
   registry="${control%%/*}"
   aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null
 
@@ -123,14 +126,22 @@ cmd_images() {
     -f infrastructure/images/control-plane.Dockerfile -t "$control:$sha" --push .
   docker buildx build --platform linux/arm64 --provenance=false --build-arg "BUILD_ID=$sha" \
     -f infrastructure/images/agent.Dockerfile -t "$agent:$sha" --push .
+  if [ -n "$ingestion" ]; then
+    docker buildx build --platform linux/arm64 --provenance=false --build-arg "BUILD_ID=$sha" \
+      -f infrastructure/images/ingestion.Dockerfile -t "$ingestion:$sha" --push .
+  fi
 
   digest() { aws ecr describe-images --repository-name "${1#*/}" --image-ids "imageTag=$sha" \
     --query 'imageDetails[0].imageDigest' --output text; }
-  local record; record="$(mktemp)"
-  python3 - "$sha" "$(digest "$control")" "$(digest "$agent")" > "$record" <<'PY'
+  local record ingestion_digest=""; record="$(mktemp)"
+  [ -z "$ingestion" ] || ingestion_digest="$(digest "$ingestion")"
+  python3 - "$sha" "$(digest "$control")" "$(digest "$agent")" "$ingestion_digest" > "$record" <<'PY'
 import json, sys
-sha, control, agent = sys.argv[1:]
-print(json.dumps({"build_id": sha, "control_plane_image_digest": control, "agent_image_digest": agent}))
+sha, control, agent, ingestion = sys.argv[1:]
+build = {"build_id": sha, "control_plane_image_digest": control, "agent_image_digest": agent}
+if ingestion:
+    build["ingestion_image_digest"] = ingestion
+print(json.dumps(build))
 PY
   aws s3 cp --quiet "$record" "$(build_record "$sha")"
   rm -f "$record"
@@ -191,7 +202,7 @@ cmd_database() {
     --database "$database" --sql "$1" >/dev/null; }
 
   local schema
-  for schema in knowledge.sql knowledge-lexical.sql; do
+  for schema in knowledge.sql knowledge-ingestion.sql knowledge-lexical.sql; do
   python3 - "$ROOT/infrastructure/database/$schema" <<'PY' | while IFS= read -r -d '' statement; do run_sql "$statement"; done
 import sys
 for statement in open(sys.argv[1]).read().split("\n--;\n"):
@@ -208,15 +219,19 @@ PY
     --database "$database" --sql "$1" --query 'records[0][0].longValue' --output text; }
   lexical_backfill number
 
-  local host password
+  local host
   host="$(aws rds describe-db-clusters --db-cluster-identifier "$cluster" \
     --query 'DBClusters[0].Endpoint' --output text)"
-  password="$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40)"
   # The credential goes through files only this user can read, never a command line.
   local scratch; scratch="$(umask 077 && mktemp -d)"
   # shellcheck disable=SC2064  # expand now: the variable is local to this function
   trap "rm -rf '$scratch'" EXIT
-  (umask 077 && printf "ALTER ROLE aidlc_reader PASSWORD '%s'" "$password" > "$scratch/alter.sql")
+
+  # set_credential <role>: a new password for the role, stored under each secret ID on stdin.
+  set_credential() {
+  local role="$1" password secret
+  password="$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40)"
+  (umask 077 && printf "ALTER ROLE %s PASSWORD '%s'" "$role" "$password" > "$scratch/alter.sql")
   aws rds-data execute-statement --resource-arn "$cluster" --secret-arn "$master" \
     --database "$database" --sql "file://$scratch/alter.sql" >/dev/null
   while IFS= read -r secret; do
@@ -233,17 +248,28 @@ except ValueError:
     document = {}
 if not isinstance(document, dict):
     document = {}
-document.update(username="aidlc_reader", password=os.environ["AIDLC_READER_PASSWORD"],
+document.update(username=sys.argv[4], password=os.environ["AIDLC_READER_PASSWORD"],
                 host=sys.argv[1], port=5432, dbname=sys.argv[2])
-json.dump(document, open(sys.argv[3], "w"))' "$host" "$database" "$scratch/secret.json")
+json.dump(document, open(sys.argv[3], "w"))' "$host" "$database" "$scratch/secret.json" "$role")
     aws secretsmanager put-secret-value --secret-id "$secret" \
       --secret-string "file://$scratch/secret.json" >/dev/null ||
-      die "the reader password was changed in the database but not stored under $secret; run this command again"
-    echo "Reader credential stored under $secret."
-  done < <(field reader_secret_ids)
+      die "the password of $role was changed in the database but not stored under $secret; run this command again"
+    echo "Credential of $role stored under $secret."
+  done
+  rm -f "$scratch/alter.sql" "$scratch/secret.json"
+  }
+
+  set_credential aidlc_reader < <(field reader_secret_ids)
+  # Present only when ingestion is configured (ingestion_routes); the role exists either way.
+  local writer
+  writer="$(echo "$info" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("writer_secret_id") or "")')"
+  if [ -n "$writer" ]; then
+    set_credential aidlc_ingest_writer <<< "$writer"
+  else
+    echo "Ingestion is not configured: the writer role has no credential and cannot log in."
+  fi
   rm -rf "$scratch"
-  unset password
-  echo "Running this command again rotates the reader credential; agents pick it up on the next rejected connection."
+  echo "Running this command again rotates these credentials; workloads pick them up on the next rejected connection."
 }
 
 cmd_smoke() {
@@ -287,5 +313,5 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 command="${1:-}"; shift || true
 case "$command" in
   init|plan|apply|images|database|smoke|builds) "cmd_$command" "$@" ;;
-  *) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

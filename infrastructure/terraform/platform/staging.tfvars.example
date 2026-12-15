@@ -34,8 +34,13 @@ artifact_bucket_aliases = ["artifacts"]
 # rerank_model_arn = "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0"
 # retrieval_settings = { candidates_per_leg = 30, rerank_candidates = 20, budget_ms = 8000 }
 
+# Knowledge ingestion (optional). See ingestion.dev.tfvars.example and
+# docs/operations/knowledge-ingestion.md. Unset creates no ingestion resources.
+# ingestion_routes = [ ... ]
+
 # Set by scripts/deploy/deploy.sh from the published build; do not edit by hand.
 # build_id                   = "<full commit SHA>"
 # control_plane_image_digest = "sha256:..."
 # agent_image_digest         = "sha256:..."
+# ingestion_image_digest     = "sha256:..."
 # seed_file                  = "<path to rendered seed>"

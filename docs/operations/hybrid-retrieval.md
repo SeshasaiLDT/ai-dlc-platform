@@ -180,7 +180,7 @@ With `retrieval_mode = "hybrid"` alone there is no IAM or network change: the le
 
 Order matters only in one place: apply the schema before turning hybrid on. Turning it on first is safe but pointless; the lexical leg reports `lexical_unavailable` until the schema exists.
 
-1. **Schema.** `scripts/deploy/platform.sh database`. It applies `knowledge.sql`, then `knowledge-lexical.sql`, then backfills, and only when the backfill is complete sets the reader credential. Note that this command rotates the reader credential, as it always has.
+1. **Schema.** `scripts/deploy/platform.sh database`. It applies `knowledge.sql`, `knowledge-ingestion.sql` and `knowledge-lexical.sql` in that order, then backfills, and only when the backfill is complete sets the reader and writer credentials. Note that this command rotates the reader credential, as it always has.
    - The migration adds two nullable columns, two statistics tables, five triggers, three indexes and seven functions. It does not rewrite `knowledge.chunks`, touch the embedding column or its index, or change a role. It is safe to run again.
    - The indexes are created while every row's lexical columns are still empty, so creating them is immediate. They fill during the backfill.
    - The backfill updates 500 chunks per statement until none are pending, and prints how many it changed.
@@ -283,7 +283,7 @@ Fusion alone can put a lexical false friend first. Reranking is what corrects it
 
 Not done; it needs the deployed models. After rollout:
 
-1. Ingest the Travel Platform samples (see the ingestion runbook once that change is merged) and confirm `pending = 0`.
+1. Ingest the Travel Platform samples (see [knowledge ingestion](knowledge-ingestion.md)) and confirm `pending = 0`.
 2. Ask the labeled questions through the Investigation agent in the console, or call `knowledge_search` directly, in each mode: `retrieval_mode = "semantic"`, then `"hybrid"` without `rerank_model_arn`, then with it. Each change is a plan and apply.
 3. For each question record the returned `path` values in order and compute MRR and Recall@3 against the labels in `tests/support/retrieval.py`. The dev corpus is whatever was ingested, so use labels for chunks that exist there.
 4. Read latency from `knowledge.retrieval.stage.duration_ms` by `stage` (p50 and p95), and the share of degraded requests from `knowledge.retrieval.degraded` by `reason`. In CloudWatch Logs Insights, on the agents' log groups:
@@ -296,12 +296,7 @@ Not done; it needs the deployed models. After rollout:
 
 ## Dependencies and open items
 
-- **Knowledge ingestion (PR #52)** is a separate change, and neither needs the other's code: the lexical columns are filled by database triggers, whoever writes the rows, and the ingestion writer needs no new privilege. A trial merge of the two branches ran every test of both, including both PostgreSQL suites on one server. Whichever merges second has seven files to reconcile, all of them "keep both sides":
-  - `scripts/deploy/platform.sh`: the SQL list in `database` becomes `knowledge.sql knowledge-ingestion.sql knowledge-lexical.sql`, and the lexical backfill stays before the credentials are set. The ingestion change's infrastructure test asserts the two-file list literally and must be updated to the three-file list.
-  - `.github/workflows/quality-gates.yml`: one `knowledge-store` job that runs both PostgreSQL test files, and both sets of offline tests in the contract job.
-  - `infrastructure/terraform/platform/variables.tf` and `staging.tfvars.example`, `README.md`, `tests/test_deployment_infrastructure.py`, `tests/test_operations_documentation.py`: adjacent additions.
-
-  Both also add a Cohere module under `ai_dlc.adapters.knowledge` (`cohere.py` there, `cohere_query.py` here); they do not collide.
+- **Knowledge ingestion** is merged and reconciled with this change. `platform.sh database` applies `knowledge.sql`, `knowledge-ingestion.sql`, then `knowledge-lexical.sql`, backfills, and only then sets the reader and writer credentials. The ingestion writer needs no change and no new privilege: the lexical columns and statistics are filled by database triggers when it publishes or replaces a revision. The test `test_chunks_the_ingestion_writer_publishes_are_found_by_hybrid_retrieval` applies all three files in that order, publishes through the ingestion handler as the writer role, and finds the chunks through both legs as the reader role. The `knowledge-store` CI job runs both PostgreSQL suites.
 - **Model access.** Cohere Embed v4 and Cohere Rerank 3.5 must be enabled for the account in `us-east-1`. Enabling a third-party model is an account-level subscription step, done once by an administrator; agent roles are deliberately not given marketplace permissions.
 - **Embedding invocation.** If the account must invoke Embed v4 through an inference profile, set `embedding_model_id` to the profile ID and add its ARN to `model_resource_arns`. Not verified against the account.
 - **Not verified:** a Terraform plan against dev state, a live `Rerank` call, the `bedrock-agent-runtime` endpoint from an agent runtime, and the migration on Aurora itself. The SQL uses only core PostgreSQL features (PL/pgSQL, `jsonb`, GIN, statement triggers with transition tables), was run on PostgreSQL 16.16, and does not depend on the pgvector version.

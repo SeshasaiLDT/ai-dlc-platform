@@ -18,6 +18,7 @@ DOCUMENTS = [
     "docs/security/prompt-injection-defenses.md",
     "docs/operations/staging-deployment.md",
     "docs/operations/runbooks.md",
+    "docs/operations/knowledge-ingestion.md",
     "docs/operations/hybrid-retrieval.md",
     "docs/operations/acceptance-tracking.md",
     "docs/testing/performance-and-resilience.md",
@@ -26,6 +27,8 @@ DOCUMENTS = [
 # Written by the operator for one environment and ignored by git.
 OPERATOR_FILES = {
     "configs/deployments/staging.yaml",
+    "configs/deployments/dev.yaml",
+    "infrastructure/terraform/platform/dev.tfvars",
     "infrastructure/terraform/platform/staging.tfvars",
     "scripts/publish-console.sh",  # in the ai-dlc-ui repository
 }

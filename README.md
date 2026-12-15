@@ -167,8 +167,14 @@ redaction policy, and the storage controls a deployment still has to provide.
 [Knowledge topology](docs/architecture/knowledge-topology.md) is the design for
 pgvector layouts behind Resource Bindings, the chunk metadata model and the
 retrieval port. The pgvector adapter (`ai_dlc.adapters.knowledge`) implements
-the port and is tested against a database double; no instance has been
-provisioned and no ingestion pipeline exists.
+the port and is tested against a database double.
+
+[Knowledge ingestion](docs/operations/knowledge-ingestion.md) is a separate Lambda
+function that chunks code and documents uploaded to S3, embeds them with Cohere
+Embed v4 on Amazon Bedrock and publishes them atomically to the same pgvector
+table. It is tested offline and against local PostgreSQL with pgvector, and has
+not been deployed.
+
 [Hybrid knowledge retrieval](docs/operations/hybrid-retrieval.md) adds opt-in
 BM25 search, rank fusion and Bedrock reranking to the same port; it is tested
 on PostgreSQL with pgvector and has not been deployed.

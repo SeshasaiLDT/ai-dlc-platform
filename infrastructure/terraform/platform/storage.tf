@@ -47,12 +47,13 @@ resource "aws_kms_alias" "data" {
 locals {
   buckets = merge(
     {
-      ui      = "console build, served only through CloudFront"
+      ui      = "console build served only through CloudFront"
       payload = "large operational-state payloads"
       config  = "trusted deployment seed"
       audit   = "CloudTrail log files"
     },
-    { for alias in var.artifact_bucket_aliases : "artifact-${alias}" => "artifact store '${alias}'" },
+    { for alias in var.artifact_bucket_aliases : "artifact-${alias}" => "artifact store ${alias}" },
+    length(var.ingestion_routes) > 0 ? { intake = "knowledge ingestion intake for code and documents" } : {},
   )
   # The console bucket is read by CloudFront and the audit bucket is written by CloudTrail;
   # neither can use this key without extra grants, so both use S3-managed encryption and have

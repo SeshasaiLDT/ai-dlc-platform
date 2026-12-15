@@ -2,8 +2,9 @@
 #
 # Agents run in private subnets. They reach AWS services through VPC endpoints and, only when
 # enable_nat_egress is true, the internet through one NAT gateway. The database accepts
-# connections from the agents' security group and nothing else. The control-plane Lambda is
-# deliberately outside this VPC: it holds no database or connection-secret access.
+# connections from the agents' security group and, when ingestion is configured, from the
+# ingestion function's (ingestion.tf): nothing else. The control-plane Lambda is deliberately
+# outside this VPC: it holds no database or connection-secret access.
 
 data "aws_availability_zones" "available" {
   state = "available"

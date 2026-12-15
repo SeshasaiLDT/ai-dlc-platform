@@ -7,7 +7,7 @@
 # same token again and authorizes the caller itself.
 
 resource "aws_ecr_repository" "this" {
-  for_each             = toset(["control-plane", "agent"])
+  for_each             = toset(["control-plane", "agent", "ingestion"])
   name                 = "${local.name}/${each.key}"
   image_tag_mutability = "IMMUTABLE"
 

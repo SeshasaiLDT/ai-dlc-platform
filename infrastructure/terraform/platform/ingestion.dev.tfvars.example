@@ -1,0 +1,48 @@
+# Knowledge ingestion for the AI-DLC dev environment (us-east-1). Append these settings to
+# dev.tfvars (ignored by git). Nothing here is a secret. See
+# docs/operations/knowledge-ingestion.md for the deployment order.
+
+# Intake prefix -> logical knowledge source. Each route must be backed by the dev seed
+# (configs/deployments/dev.yaml): the initiative, an enabled knowledge source with a knowledge
+# Resource Binding on `ingestion_connection_alias`, and, for code, one of its repositories.
+ingestion_routes = [
+  {
+    prefix              = "travel-platform/architecture/"
+    initiative_id       = "travel-platform"
+    knowledge_source_id = "architecture"
+    source_class        = "design_document"
+  },
+  {
+    prefix              = "travel-platform/codebase/travel-api/"
+    initiative_id       = "travel-platform"
+    knowledge_source_id = "codebase"
+    source_class        = "code"
+    repository          = "travel-api"
+  },
+]
+
+ingestion_connection_alias   = "shared-vector"
+ingestion_embedding_model_id = "cohere.embed-v4:0"
+ingestion_embedding_profile  = "cohere-embed-v4-1024"
+
+# What the agents query with. It must name the same embedding space, or ingested chunks are
+# never retrieved (terraform plan warns when the two profiles differ).
+embedding_model_id   = "cohere.embed-v4:0"
+embedding_dimensions = 1024
+embedding_profile    = "cohere-embed-v4-1024"
+
+# Defaults, shown for review. Sizes are characters.
+ingestion_limits = {
+  chunk_chars         = 2000
+  chunk_overlap_chars = 200
+  max_object_bytes    = 1048576
+  max_chunks          = 500
+  embed_batch_size    = 48
+}
+ingestion_timeout_seconds = 300
+# Needs an account concurrency quota of at least 14 (Lambda keeps 10 unreserved). On an account
+# with the starting quota of 10, use -1: no reservation, so nothing bounds parallel ingestions.
+ingestion_reserved_concurrency = 4
+
+# Set from the published build by scripts/deploy/platform.sh; do not edit by hand.
+# ingestion_image_digest = "sha256:..."
