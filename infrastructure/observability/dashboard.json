@@ -22,10 +22,12 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,outcome} MetricName=\"task.executions.finished\"', 'Sum', 300)",
-            "label": "task.executions.finished"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,outcome} MetricName=\"task.executions.finished\"', 'Sum', 300)",
+              "label": "task.executions.finished"
+            }
+          ]
         ]
       }
     },
@@ -248,14 +250,18 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"platform\"', 'Sum', 300)",
-            "label": "step.attempts"
-          },
-          {
-            "expression": "SEARCH('{AIDLC/Platform,operation,status_class,failure_domain} MetricName=\"api.requests\" failure_domain=\"platform\"', 'Sum', 300)",
-            "label": "api.requests"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"platform\"', 'Sum', 300)",
+              "label": "step.attempts"
+            }
+          ],
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,operation,status_class,failure_domain} MetricName=\"api.requests\" failure_domain=\"platform\"', 'Sum', 300)",
+              "label": "api.requests"
+            }
+          ]
         ]
       }
     },
@@ -271,18 +277,24 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"dependency\"', 'Sum', 300)",
-            "label": "step.attempts"
-          },
-          {
-            "expression": "SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\"tool.invocations\" failure_domain=\"dependency\"', 'Sum', 300)",
-            "label": "tool.invocations"
-          },
-          {
-            "expression": "SEARCH('{AIDLC/Platform,model_role,outcome,failure_domain} MetricName=\"model.calls\" failure_domain=\"dependency\"', 'Sum', 300)",
-            "label": "model.calls"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"dependency\"', 'Sum', 300)",
+              "label": "step.attempts"
+            }
+          ],
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\"tool.invocations\" failure_domain=\"dependency\"', 'Sum', 300)",
+              "label": "tool.invocations"
+            }
+          ],
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,model_role,outcome,failure_domain} MetricName=\"model.calls\" failure_domain=\"dependency\"', 'Sum', 300)",
+              "label": "model.calls"
+            }
+          ]
         ]
       }
     },
@@ -306,10 +318,12 @@
               "label": "task.executions.uncertain"
             }
           ],
-          {
-            "expression": "SEARCH('{AIDLC/Platform,capability,outcome} MetricName=\"step.reconciliations\"', 'Sum', 300)",
-            "label": "step.reconciliations"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,capability,outcome} MetricName=\"step.reconciliations\"', 'Sum', 300)",
+              "label": "step.reconciliations"
+            }
+          ]
         ]
       }
     },
@@ -325,14 +339,18 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"unclassified\"', 'Sum', 300)",
-            "label": "step.attempts"
-          },
-          {
-            "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"a2a.dispatches\" failure_domain=\"unclassified\"', 'Sum', 300)",
-            "label": "a2a.dispatches"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"step.attempts\" failure_domain=\"unclassified\"', 'Sum', 300)",
+              "label": "step.attempts"
+            }
+          ],
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,capability,outcome,failure_domain} MetricName=\"a2a.dispatches\" failure_domain=\"unclassified\"', 'Sum', 300)",
+              "label": "a2a.dispatches"
+            }
+          ]
         ]
       }
     },
@@ -358,10 +376,12 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,capability} MetricName=\"a2a.dispatch.duration_ms\"', 'p95', 300)",
-            "label": "a2a.dispatch.duration_ms"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,capability} MetricName=\"a2a.dispatch.duration_ms\"', 'p95', 300)",
+              "label": "a2a.dispatch.duration_ms"
+            }
+          ]
         ]
       }
     },
@@ -377,14 +397,18 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,tool} MetricName=\"tool.duration_ms\"', 'p95', 300)",
-            "label": "tool.duration_ms"
-          },
-          {
-            "expression": "SEARCH('{AIDLC/Platform,model_role} MetricName=\"model.call.duration_ms\"', 'p95', 300)",
-            "label": "model.call.duration_ms"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,tool} MetricName=\"tool.duration_ms\"', 'p95', 300)",
+              "label": "tool.duration_ms"
+            }
+          ],
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,model_role} MetricName=\"model.call.duration_ms\"', 'p95', 300)",
+              "label": "model.call.duration_ms"
+            }
+          ]
         ]
       }
     },
@@ -498,10 +522,12 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,capability} MetricName=\"capability.agents.ready\"', 'Minimum', 300)",
-            "label": "capability.agents.ready"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,capability} MetricName=\"capability.agents.ready\"', 'Minimum', 300)",
+              "label": "capability.agents.ready"
+            }
+          ]
         ]
       }
     },
@@ -517,10 +543,12 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\"gateway.tool.calls\"', 'Sum', 300)",
-            "label": "gateway.tool.calls"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,tool,outcome,failure_domain} MetricName=\"gateway.tool.calls\"', 'Sum', 300)",
+              "label": "gateway.tool.calls"
+            }
+          ]
         ]
       }
     },
@@ -571,10 +599,12 @@
         "region": "${AWS::Region}",
         "period": 300,
         "metrics": [
-          {
-            "expression": "SEARCH('{AIDLC/Platform,source} MetricName=\"telemetry.dropped\"', 'Maximum', 300)",
-            "label": "telemetry.dropped"
-          }
+          [
+            {
+              "expression": "SEARCH('{AIDLC/Platform,source} MetricName=\"telemetry.dropped\"', 'Maximum', 300)",
+              "label": "telemetry.dropped"
+            }
+          ]
         ]
       }
     }

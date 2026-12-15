@@ -28,8 +28,13 @@ artifact_bucket_aliases = ["artifacts"]
 
 # alarm_email = "REPLACE-WITH-ON-CALL-ADDRESS"
 
+# Knowledge ingestion (optional). See ingestion.dev.tfvars.example and
+# docs/operations/knowledge-ingestion.md. Unset creates no ingestion resources.
+# ingestion_routes = [ ... ]
+
 # Set by scripts/deploy/deploy.sh from the published build; do not edit by hand.
 # build_id                   = "<full commit SHA>"
 # control_plane_image_digest = "sha256:..."
 # agent_image_digest         = "sha256:..."
+# ingestion_image_digest     = "sha256:..."
 # seed_file                  = "<path to rendered seed>"

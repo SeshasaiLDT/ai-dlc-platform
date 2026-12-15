@@ -73,7 +73,7 @@ scripts/deploy/platform.sh database
 
 Applies `infrastructure/database/knowledge.sql` through the RDS Data API, sets a generated password on the read-only role and stores it in Secrets Manager. Nothing is printed. Running it again rotates the credential.
 
-The table is empty afterwards. There is no ingestion pipeline yet, so retrieval returns nothing and investigations report insufficient evidence until chunks are loaded by other means.
+The command also applies `infrastructure/database/knowledge-ingestion.sql` and, when `ingestion_routes` is set, stores the ingestion writer's credential. The table is empty afterwards: retrieval returns nothing and investigations report insufficient evidence until documents are ingested. See [knowledge ingestion](knowledge-ingestion.md).
 
 ## 5. Build and publish images
 
