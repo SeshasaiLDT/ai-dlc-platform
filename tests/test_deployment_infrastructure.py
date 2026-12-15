@@ -105,6 +105,8 @@ def test_only_agents_can_read_connection_secrets_and_only_under_their_environmen
             assert actions <= {
                 "ecr:GetAuthorizationToken", "cloudwatch:PutMetricData", "xray:PutTraceSegments",
                 "xray:PutTelemetryRecords", "xray:GetSamplingRules", "xray:GetSamplingTargets",
+                # No resource type exists to scope it to; the model is named by InvokeModel.
+                "bedrock:Rerank",
                 # Lambda's own network interfaces in the VPC: no resource-level permissions.
                 "ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces",
                 "ec2:DescribeSubnets", "ec2:DeleteNetworkInterface",
@@ -342,7 +344,95 @@ def test_the_ingestion_schema_is_additive_and_only_the_writer_can_write():
     assert "aidlc_reader" not in sql and "aidlc_ingest_writer" not in reader
     assert "PASSWORD" not in sql
     script = (ROOT / "scripts/deploy/platform.sh").read_text()
-    assert "for schema in knowledge.sql knowledge-ingestion.sql; do" in script
+    # Applied after the base schema and before the lexical schema, whose triggers then serve
+    # the rows this role writes.
+    assert "for schema in knowledge.sql knowledge-ingestion.sql knowledge-lexical.sql; do" in script
     assert "set_credential aidlc_ingest_writer" in script
     example = (STACK / "ingestion.dev.tfvars.example").read_text()
     assert not re.search(r"\b\d{12}\b", example) and "ingestion_routes = [" in example
+
+
+# -- hybrid retrieval ----------------------------------------------------------------------------
+
+LEXICAL_SQL = (ROOT / "infrastructure/database/knowledge-lexical.sql").read_text()
+
+
+def test_hybrid_retrieval_is_off_unless_configured_and_reranking_adds_only_what_it_needs():
+    variables, agents, network = (TERRAFORM[n] for n in ("variables.tf", "agents.tf", "network.tf"))
+    mode = variables.split('variable "retrieval_mode"')[1].split("\nvariable ")[0]
+    arn = variables.split('variable "rerank_model_arn"')[1].split("\nvariable ")[0]
+    assert 'default     = "semantic"' in mode and 'default     = ""' in arn
+    assert "foundation-model|inference-profile" in arn
+    for name in ("RETRIEVAL_MODE", "RERANK_MODEL_ARN", "RETRIEVAL_SETTINGS"):
+        assert f"AIDLC_DEPLOY_{name} " in agents
+    assert 'rerank_enabled = var.rerank_model_arn != ""' in agents
+    assert 'check "reranking_needs_hybrid_retrieval"' in agents
+    # Two statements, both only when a model is configured and only for knowledge readers.
+    rerank = agents.split('sid       = "Rerank"')[1].split("\n  }")[0]
+    model = agents.split('sid       = "RerankModel"')[1].split("\n  }")[0]
+    assert 'actions   = ["bedrock:Rerank"]' in rerank
+    assert 'actions   = ["bedrock:InvokeModel"]' in model
+    assert "resources = [var.rerank_model_arn]" in model and '"*"' not in model
+    condition = (
+        "local.rerank_enabled && contains(lookup(var.agent_secret_types, each.key, []), "
+        '"knowledge") ? [1] : []'
+    )
+    assert agents.count(condition) == 2
+    assert ALL.count('"bedrock:Rerank"') == 1 and "aws-marketplace" not in ALL
+    # The Rerank API lives on bedrock-agent-runtime; agents have no internet route to it.
+    assert 'var.rerank_model_arn != "" ? ["bedrock-agent-runtime"] : []' in network
+    assert "private_dns_enabled = true" in network
+
+
+def test_the_lexical_migration_is_additive_and_grants_the_reader_only_what_it_reads():
+    statements = [part.strip() for part in LEXICAL_SQL.split("\n--;\n")]
+    code = "\n".join(
+        line for line in LEXICAL_SQL.splitlines() if not line.lstrip().startswith("--")
+    )
+    for forbidden in (
+        "DROP TABLE", "DROP COLUMN", "ALTER COLUMN", "TRUNCATE knowledge", "CREATE EXTENSION",
+        "ts_rank", "to_tsvector", "CREATE ROLE", "PASSWORD", "GRANT ALL",
+        "DROP INDEX", "REINDEX", "VACUUM FULL",
+    ):  # fmt: skip
+        assert forbidden not in code, forbidden
+    # New columns are nullable and have no default: a catalog change, not a table rewrite.
+    columns = [s for s in statements if "ADD COLUMN" in s]
+    assert len(columns) == 2
+    for column in columns:
+        assert "IF NOT EXISTS" in column and "DEFAULT" not in column and "NOT NULL" not in column
+    assert "embedding" not in code.replace("embedding_profile", "")
+    grants = re.findall(r"GRANT (.+?) TO (\w+)", code, re.S)
+    assert len(grants) == 1 and grants[0][1] == "aidlc_reader"
+    assert grants[0][0].split(" ON ")[0] == "SELECT"
+    assert "chunks_lexical_corpus" in grants[0][0] and "chunks_lexical_terms" in grants[0][0]
+    # Statistics are keyed by initiative and source, and written only by definer-rights triggers.
+    for table in ("chunks_lexical_corpus", "chunks_lexical_terms"):
+        definition = code.split(f"CREATE TABLE IF NOT EXISTS knowledge.{table}")[1].split(")\n")[0]
+        assert "initiative_id" in definition and "knowledge_source_id" in definition
+    assert code.count("SECURITY DEFINER") == 2
+    assert code.count("SET search_path = pg_catalog, pg_temp") == 2
+    for function in ("lexical_backfill(integer)", "lexical_refresh_statistics()"):
+        assert f"REVOKE ALL ON FUNCTION knowledge.{function} FROM PUBLIC" in code
+    for statement in statements:
+        if statement.lstrip("- \n").startswith(("CREATE", "ALTER")) and "FUNCTION" not in statement:
+            assert re.search(r"IF NOT EXISTS|OR REPLACE", statement), statement[:60]
+
+
+def test_the_database_command_applies_the_lexical_schema_after_the_base_schema_and_backfills():
+    script = (ROOT / "scripts/deploy/platform.sh").read_text()
+    database = script.split("cmd_database() {")[1].split("\ncmd_smoke()")[0]
+    # After the base schema, and after any other schema file a later change adds to the list.
+    assert re.search(
+        r"for schema in knowledge\.sql( [\w.-]+)* knowledge-lexical\.sql; do", database
+    )
+    # The backfill must finish before any credential is set: a failure exits first.
+    applied, backfill = database.index("Schema applied."), database.index("lexical_backfill number")
+    assert applied < backfill < database.index("ALTER ROLE ")
+    loop = script.split("\nlexical_backfill() {")[1].split("\n}\n")[0]
+    assert "lexical_backfill(500)" in loop
+    # A batch that changes nothing ends the loop only when no row is pending.
+    zero = loop.index('if [ "$changed" -gt 0 ]')
+    pending = loop.index("WHERE lexical_tf IS NULL")
+    assert zero < pending < loop.index('if [ "$pending" -eq 0 ]') < loop.index("return 0")
+    assert loop.count("return 0") == 1 and "break" not in loop
+    assert loop.count("die ") == 4 and 'sleep "$delay"' in loop and "-le 60" in loop

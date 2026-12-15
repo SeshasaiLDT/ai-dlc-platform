@@ -2,8 +2,14 @@
 
 This is the retrieval port and the isolation rules around it. `VectorSearch` is the seam;
 `ai_dlc.adapters.knowledge.PgVectorSearch` implements it for PostgreSQL with pgvector.
+
+With a `HybridRetriever` the same authorized queries feed a semantic and a lexical search,
+whose candidates are fused and optionally reranked (see `hybrid.py`). Without one, retrieval
+is the semantic search it has always been. Authorization, binding resolution and the check of
+every returned row against the required filters are the same code in both modes.
 """
 
+import time
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
@@ -18,6 +24,7 @@ from ai_dlc.application.resource_bindings.models import (
 )
 from ai_dlc.domain.identity import Principal
 
+from .hybrid import HybridRetriever, LegsUnavailable, RetrievalObserver, RetrievalTrace
 from .models import (
     RESERVED_FILTER_FIELDS,
     Hit,
@@ -54,9 +61,37 @@ class VectorSearch(Protocol):
 
 
 class KnowledgeService:
-    def __init__(self, contexts, bindings, search: VectorSearch, *, environment: str = "runtime"):
+    def __init__(
+        self,
+        contexts,
+        bindings,
+        search: VectorSearch,
+        *,
+        environment: str = "runtime",
+        hybrid: HybridRetriever | None = None,
+        observers: tuple[RetrievalObserver, ...] = (),
+    ):
         self.contexts, self.bindings, self.search = contexts, bindings, search
         self.environment = environment
+        self.hybrid, self.observers = hybrid, tuple(observers)
+
+    @staticmethod
+    def _checked(hit, query: PhysicalQuery) -> Hit:
+        """A row is returned or handed to a later stage only if it matches the required filters."""
+        hit = Hit.model_validate(hit.model_dump() if isinstance(hit, Hit) else hit)
+        stored = hit.metadata.model_dump()
+        if any(stored.get(name) != value for name, value in query.required_filters):
+            # The store returned a row outside the required filters. Return nothing.
+            raise KnowledgeError("knowledge_isolation_violation")
+        return hit
+
+    def _observe(self, trace: RetrievalTrace, started: float) -> None:
+        trace.duration_ms["total"] = (time.monotonic() - started) * 1000.0
+        for observer in self.observers:
+            try:
+                observer.retrieval(trace)
+            except Exception:  # noqa: BLE001 - telemetry never changes a retrieval's outcome
+                continue
 
     def _physical(self, request: RetrievalRequest, source: str, trusted) -> PhysicalQuery:
         try:
@@ -114,19 +149,52 @@ class KnowledgeService:
             raise KnowledgeError("authorization_failed") from None
         # Resolve every source before querying any: one refused source refuses the request.
         queries = [(source, self._physical(request, source, trusted)) for source in request.sources]
+        started = time.monotonic()
+        trace = RetrievalTrace(
+            initiative_id=trusted.resolution.authorization.initiative_id,
+            mode="semantic" if self.hybrid is None else self.hybrid.mode,
+            embedding_profile=getattr(self.search, "embedding_profile", None),
+            embedding_model=getattr(self.search, "embedding_model", None),
+            sources=len(queries),
+            requested=request.top_k,
+        )
         chunks: list[RetrievedChunk] = []
+        try:
+            if self.hybrid is None:
+                chunks = self._semantic(request, queries, trace)
+            else:
+                chunks = self.hybrid.retrieve(request, queries, check=self._checked, trace=trace)
+        except LegsUnavailable:
+            trace.error_code = "knowledge_unavailable"
+            raise KnowledgeError("knowledge_unavailable") from None
+        except KnowledgeError as error:
+            trace.error_code = error.code
+            raise
+        except Exception:
+            # The store's own failure propagates unchanged; telemetry records only that it failed.
+            trace.error_code = "knowledge_unavailable"
+            raise
+        else:
+            trace.candidates["returned"] = len(chunks)
+        finally:
+            self._observe(trace, started)
+        return RetrievalResult(chunks=tuple(chunks))
+
+    def _semantic(self, request: RetrievalRequest, queries, trace: RetrievalTrace):
+        chunks: list[RetrievedChunk] = []
+        found = 0
         for source, query in queries:
+            started = time.monotonic()
             try:
                 hits = self.search.search(query)
             except Exception:
                 raise KnowledgeError("knowledge_unavailable") from None
-            required = dict(query.required_filters)
+            trace.duration_ms["semantic"] = (
+                trace.duration_ms.get("semantic", 0.0) + (time.monotonic() - started) * 1000.0
+            )
             for hit in hits[: request.top_k]:
-                hit = Hit.model_validate(hit.model_dump() if isinstance(hit, Hit) else hit)
-                stored = hit.metadata.model_dump()
-                if any(stored.get(name) != value for name, value in required.items()):
-                    # The store returned a row outside the required filters. Return nothing.
-                    raise KnowledgeError("knowledge_isolation_violation")
+                hit = self._checked(hit, query)
+                found += 1
                 chunks.append(
                     RetrievedChunk(
                         knowledge_source_id=source,
@@ -135,5 +203,6 @@ class KnowledgeService:
                         metadata=hit.metadata,
                     )
                 )
+        trace.candidates["semantic"] = found
         chunks.sort(key=lambda chunk: chunk.score, reverse=True)
-        return RetrievalResult(chunks=tuple(chunks[: request.top_k]))
+        return chunks[: request.top_k]

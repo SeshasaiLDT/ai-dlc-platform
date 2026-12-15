@@ -13,13 +13,15 @@ data "aws_availability_zones" "available" {
 locals {
   zones = slice(data.aws_availability_zones.available.names, 0, var.availability_zone_count)
 
-  interface_endpoints = [
+  # The Bedrock Rerank API is served by bedrock-agent-runtime, not bedrock-runtime. Its
+  # endpoint exists only when a reranking model is configured.
+  interface_endpoints = concat([
     "ecr.api",
     "ecr.dkr",
     "logs",
     "secretsmanager",
     "bedrock-runtime",
-  ]
+  ], var.rerank_model_arn != "" ? ["bedrock-agent-runtime"] : [])
 }
 
 resource "aws_vpc" "main" {

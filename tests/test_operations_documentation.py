@@ -19,6 +19,7 @@ DOCUMENTS = [
     "docs/operations/staging-deployment.md",
     "docs/operations/runbooks.md",
     "docs/operations/knowledge-ingestion.md",
+    "docs/operations/hybrid-retrieval.md",
     "docs/operations/acceptance-tracking.md",
     "docs/testing/performance-and-resilience.md",
     "docs/testing/quality-gates.md",

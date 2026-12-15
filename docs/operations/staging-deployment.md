@@ -71,9 +71,9 @@ export AIDLC_SEED=$PWD/configs/deployments/staging.yaml
 scripts/deploy/platform.sh database
 ```
 
-Applies `infrastructure/database/knowledge.sql` through the RDS Data API, sets a generated password on the read-only role and stores it in Secrets Manager. Nothing is printed. Running it again rotates the credential.
+Applies `infrastructure/database/knowledge.sql`, `infrastructure/database/knowledge-ingestion.sql` and `infrastructure/database/knowledge-lexical.sql` (the additive schema for BM25 search), in that order, through the RDS Data API. It then brings any existing chunks into the lexical corpus in batches and, only when none is pending, sets a generated password on the read-only role and stores it in Secrets Manager. Nothing is printed. Running it again rotates the credential. Lexical search is only used when `retrieval_mode = "hybrid"`; see [Hybrid knowledge retrieval](hybrid-retrieval.md).
 
-The command also applies `infrastructure/database/knowledge-ingestion.sql` and, when `ingestion_routes` is set, stores the ingestion writer's credential. The table is empty afterwards: retrieval returns nothing and investigations report insufficient evidence until documents are ingested. See [knowledge ingestion](knowledge-ingestion.md).
+When `ingestion_routes` is set, the command also stores the ingestion writer's credential. The table is empty afterwards: retrieval returns nothing and investigations report insufficient evidence until documents are ingested. See [knowledge ingestion](knowledge-ingestion.md).
 
 ## 5. Build and publish images
 

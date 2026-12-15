@@ -210,6 +210,19 @@ CATALOG: dict[str, MetricDefinition] = {
            "Structured-output repair attempts in capability agent runs."),
         _m("capability.limit_exhausted", "counter", "Count", ["initiative"],
            "Capability agent runs stopped by an iteration, time or review limit."),
+        # knowledge retrieval (counts, codes and milliseconds; never a question or a chunk)
+        _m("knowledge.retrievals", "counter", "Count",
+           ["initiative", "mode", "outcome", "failure_domain"],
+           "Knowledge retrievals by mode (semantic, hybrid, hybrid_rerank) and outcome "
+           "(ok, degraded, failed)."),
+        _m("knowledge.retrieval.stage.duration_ms", "histogram", "Milliseconds",
+           ["initiative", "stage"],
+           "Time in one retrieval stage: semantic, lexical, fuse, rerank, total."),
+        _m("knowledge.retrieval.candidates", "histogram", "Count", ["initiative", "stage"],
+           "Chunks leaving a stage: semantic, lexical, fused, rerank_input, returned."),
+        _m("knowledge.retrieval.degraded", "counter", "Count", ["initiative", "reason"],
+           "Retrievals answered without a stage, by reason (a search leg unavailable or "
+           "timed out, the reranker unavailable, timed out, invalid or out of budget)."),
         # agent health
         _m("agents.registered", "gauge", "Count", ["status"],
            "Registered agents by last reported health status (or `disabled`), however old "
@@ -544,6 +557,45 @@ class GatewayMetricsSink:
         )
         self.metrics.record("gateway.tool.duration_ms", event.latency_ms, **labels)
         self.metrics.failure("gateway", self._DOMAIN.get(event.outcome, UNCLASSIFIED))
+
+
+class KnowledgeMetricsObserver:
+    """RetrievalObserver: one retrieval as catalog metrics. Counts and timings only."""
+
+    _DOMAIN = {
+        "invalid_request": CALLER,
+        "knowledge_source_not_found": CALLER,
+        "authorization_failed": CALLER,
+        "knowledge_unavailable": DEPENDENCY,
+    }
+
+    def __init__(self, metrics: Metrics):
+        self.metrics = metrics
+
+    def retrieval(self, trace) -> None:
+        initiative = trace.initiative_id
+        domain = DOMAIN_NONE
+        if trace.error_code is not None:
+            domain = self._DOMAIN.get(trace.error_code, PLATFORM)
+        self.metrics.record(
+            "knowledge.retrievals",
+            initiative=initiative,
+            mode=trace.mode,
+            outcome=trace.outcome,
+            failure_domain=domain,
+        )
+        for stage, elapsed in trace.duration_ms.items():
+            self.metrics.record(
+                "knowledge.retrieval.stage.duration_ms", elapsed, initiative=initiative, stage=stage
+            )
+        for stage, count in trace.candidates.items():
+            self.metrics.record(
+                "knowledge.retrieval.candidates", count, initiative=initiative, stage=stage
+            )
+        for reason in trace.degraded:
+            self.metrics.record(
+                "knowledge.retrieval.degraded", initiative=initiative, reason=reason
+            )
 
 
 class MetricsTelemetry:

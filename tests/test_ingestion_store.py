@@ -12,6 +12,7 @@ Two layers:
 """
 
 import os
+import re
 import secrets as random
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -32,6 +33,8 @@ from support.ingestion import (
 
 from ai_dlc.adapters.knowledge import PgVectorChunkStore, PgVectorSearch, ingestion_store
 from ai_dlc.adapters.secrets import InMemorySecretStore
+from ai_dlc.application.knowledge import RetrievalRequest
+from ai_dlc.application.knowledge.hybrid import HybridRetriever, RetrievalTrace
 from ai_dlc.application.knowledge.ingestion import (
     ChunkLocation,
     ChunkRow,
@@ -41,7 +44,7 @@ from ai_dlc.application.knowledge.ingestion import (
     SourceIdentity,
 )
 from ai_dlc.application.knowledge.models import ChunkMetadata
-from ai_dlc.application.knowledge.service import PhysicalQuery
+from ai_dlc.application.knowledge.service import KnowledgeService, PhysicalQuery
 from ai_dlc.application.resource_bindings.models import KnowledgeIsolation
 from ai_dlc.application.secrets import ConnectionSecret, ConnectionSecrets, CredentialRejected
 from ai_dlc.deployment.ingestion import IngestionIncomplete, writer_credential
@@ -734,3 +737,109 @@ def test_ingested_chunks_are_retrieved_through_the_platform_s_pgvector_adapter(w
     code = query("codebase", "new confirmation code alphabet", path_prefix="src/travel_api/")
     assert code[0].metadata.repository == "travel-api" and "CODE_LENGTH = 8" in code[0].text
     assert query("codebase", "confirmation", path_prefix="docs/") == []
+
+
+@postgres
+def test_chunks_the_ingestion_writer_publishes_are_found_by_hybrid_retrieval():
+    """Both migrations, in the order the deploy script applies them, on one database.
+
+    The writer role publishes through the ingestion handler; the lexical columns and statistics
+    are filled by the triggers under that role; the reader role then finds the chunks through
+    both legs of hybrid retrieval.
+    """
+    script = (ROOT / "scripts/deploy/platform.sh").read_text()
+    order = re.search(r"for schema in ([^;]+); do", script).group(1).split()
+    assert order == ["knowledge.sql", "knowledge-ingestion.sql", "knowledge-lexical.sql"]
+    db = Database()
+    try:
+        for statement in sql_statements("knowledge.sql"):
+            db.run(statement)
+        # A chunk that predates both migrations, under another embedding profile.
+        db.run(LEGACY, ("c" * 64, "[" + ",".join(["0.5"] * 1024) + "]"))
+        for _ in range(2):  # the whole bootstrap is safe to run again
+            for name in order:
+                for statement in sql_statements(name):
+                    db.run(statement)
+        pending = "SELECT count(*) FROM knowledge.chunks WHERE lexical_tf IS NULL"
+        assert db.run(pending) == [[1]]
+        assert db.run("SELECT knowledge.lexical_backfill(500)") == [[1]] and db.run(pending) == [
+            [0]
+        ]
+        db.store_credentials()
+
+        world = postgres_world(db)
+        world.upload(DOCUMENT_KEY, DOCUMENT)
+        code = world.upload(CODE_KEY, CODE)
+        # Rows written by the writer role carry their lexical columns: nothing is left pending.
+        assert db.run(pending) == [[0]]
+        assert db.run("SELECT count(*) FROM knowledge.chunks WHERE ingestion_id <> 'manual-1'")[0][
+            0
+        ]
+
+        def statistics():
+            return (
+                db.run("SELECT * FROM knowledge.chunks_lexical_corpus ORDER BY 1, 2, 3"),
+                db.run("SELECT * FROM knowledge.chunks_lexical_terms ORDER BY 1, 2, 3, 4"),
+            )
+
+        def exact():
+            kept = statistics()
+            db.run("SELECT knowledge.lexical_refresh_statistics()")
+            return statistics() == kept and kept[0] and kept[1]
+
+        assert exact()  # what the triggers kept under the writer equals a full recomputation
+
+        search = PgVectorSearch(
+            ConnectionSecrets(db.secrets, environment="dev"), QueryEmbedder(), plain_connect
+        )
+        retriever = HybridRetriever(search)
+
+        def retrieve(source: str, text: str):
+            physical = PhysicalQuery(
+                connection_alias="shared-vector",
+                table="chunks",
+                namespace="knowledge",
+                isolation=KnowledgeIsolation.FILTERED_SHARED_LOCATION,
+                required_filters=(
+                    ("initiative_id", "travel-platform"),
+                    ("knowledge_source_id", source),
+                ),
+                caller_filters=(),
+                query=text,
+                top_k=3,
+            )
+            trace = RetrievalTrace(initiative_id="travel-platform", mode=retriever.mode)
+            request = RetrievalRequest(
+                initiative_id="travel-platform", sources=(source,), query=text, top_k=3
+            )
+            chunks = retriever.retrieve(
+                request, [(source, physical)], check=KnowledgeService._checked, trace=trace
+            )
+            return chunks, trace, search.lexical([physical])[0]
+
+        # An exact identifier from the ingested module: BM25 finds it as the reader role.
+        chunks, trace, lexical = retrieve("codebase", "CODE_LENGTH")
+        assert trace.degraded == [] and trace.candidates["lexical"] >= 1
+        assert trace.candidates["semantic"] >= 1
+        assert lexical and all("CODE_LENGTH" in hit.text for hit in lexical)
+        assert any("CODE_LENGTH = 8" in hit.text for hit in lexical)
+        assert "CODE_LENGTH" in chunks[0].text
+        assert chunks[0].metadata.repository == "travel-api"
+        assert chunks[0].metadata.revision == version_of(code)
+        assert chunks[0].metadata.embedding_profile == PROFILE
+        # A question in prose about the ingested design note: both legs contribute.
+        chunks, trace, lexical = retrieve("architecture", "how long is a seat held for")
+        assert trace.degraded == [] and lexical
+        assert any("held for 17 minutes" in chunk.text for chunk in chunks)
+        assert all(chunk.metadata.embedding_profile == PROFILE for chunk in chunks)
+
+        # The writer replaces a revision: the lexical index and statistics follow.
+        replaced = world.upload(DOCUMENT_KEY, DOCUMENT.replace("17 minutes", "23 minutes"))
+        assert exact()
+        chunks, trace, lexical = retrieve("architecture", "how long is a seat held for")
+        assert trace.degraded == []
+        assert any("held for 23 minutes" in chunk.text for chunk in chunks)
+        assert not any("17 minutes" in hit.text for hit in lexical)
+        assert {hit.metadata.revision for hit in lexical} == {version_of(replaced)}
+    finally:
+        db.admin.close()

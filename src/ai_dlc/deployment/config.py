@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
 from ai_dlc.application.agent_harness.models import ContractModel
+from ai_dlc.application.knowledge.hybrid import HybridSettings
 from ai_dlc.domain.identity import Capability
 
 ENV_PREFIX = "AIDLC_DEPLOY_"
@@ -50,6 +51,17 @@ class DeploymentConfig(ContractModel):
     embedding_model_id: str | None = Field(default=None, max_length=128)
     embedding_dimensions: int = Field(default=1024, ge=64, le=4096)
     embedding_profile: str = Field(default="titan-v2-1024", max_length=64)
+    # "semantic" is vector search alone, as before. "hybrid" adds BM25 and rank fusion, and
+    # needs infrastructure/database/knowledge-lexical.sql applied to the knowledge store.
+    retrieval_mode: Literal["semantic", "hybrid"] = "semantic"
+    # Bedrock reranking model for hybrid retrieval. Unset: the fused order is returned.
+    rerank_model_arn: str | None = Field(
+        default=None,
+        pattern=r"^arn:aws[a-z-]*:bedrock:[a-z0-9-]+:(\d{12})?:"
+        r"(foundation-model|inference-profile|application-inference-profile)/[A-Za-z0-9.:_-]{1,128}$",
+    )
+    # Bounds for hybrid retrieval (JSON object); anything left out keeps its default.
+    retrieval_settings: HybridSettings = Field(default_factory=HybridSettings)
 
     @field_validator("agent_endpoints")
     @classmethod
@@ -58,8 +70,15 @@ class DeploymentConfig(ContractModel):
             raise ValueError("agent endpoints must be https")
         return value
 
+    @field_validator("rerank_model_arn")
+    @classmethod
+    def reranking_needs_hybrid(cls, value: str | None, info) -> str | None:
+        if value is not None and info.data.get("retrieval_mode") != "hybrid":
+            raise ValueError("reranking requires hybrid retrieval")
+        return value
 
-_JSON_FIELDS = {"artifact_buckets", "agent_endpoints", "agent_runtimes"}
+
+_JSON_FIELDS = {"artifact_buckets", "agent_endpoints", "agent_runtimes", "retrieval_settings"}
 _LIST_FIELDS = {"oidc_audiences"}
 
 

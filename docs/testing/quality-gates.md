@@ -11,6 +11,7 @@ Status: Implemented in GitHub Actions (AIDLC-87). Branch protection is not confi
 | Integration | The composed platform over local doubles, including hosted agents over A2A | `test_fullstack_world.py`, `test_deployment_composition.py`, `test_capability_agents_e2e.py` | Quality gates: contract |
 | Security | Authorization, isolation, approval replay, secrets, prompt injection, audit fail-closed; dependency audit | `tests/security/` | Quality gates: security |
 | Evaluation | Capability datasets, repeated for stability | `python -m ai_dlc.evaluation` | Quality gates: evaluation |
+| Knowledge store | BM25, its statistics and triggers, the read-only role, and hybrid retrieval through the deployed composition, on PostgreSQL with pgvector (Bedrock is a double). A skipped test fails the job | `tests/test_hybrid_retrieval_postgres.py`, `infrastructure/database/` | Quality gates: knowledge-store |
 | Load and resilience | SLO budgets over local doubles | `tests/performance/` | Quality gates: performance |
 | SDK | The agent-harness package builds and its contracts hold | `sdk/agent-harness`, `test_sdk_package.py`, `test_agent_harness_contracts.py`, `test_capability_contracts.py` | Quality gates: sdk |
 | Infrastructure | Terraform format and validate, generated CloudFormation drift, seed, deploy script | `infrastructure/`, `scripts/deploy/` | Quality gates: infrastructure |

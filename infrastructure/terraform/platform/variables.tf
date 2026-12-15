@@ -196,6 +196,34 @@ variable "embedding_profile" {
   default     = "titan-v2-1024"
 }
 
+variable "retrieval_mode" {
+  description = "Knowledge retrieval: \"semantic\" (vector search only) or \"hybrid\" (vector search and BM25, fused). Hybrid needs infrastructure/database/knowledge-lexical.sql applied first (scripts/deploy/platform.sh database)."
+  type        = string
+  default     = "semantic"
+
+  validation {
+    condition     = contains(["semantic", "hybrid"], var.retrieval_mode)
+    error_message = "retrieval_mode is \"semantic\" or \"hybrid\"."
+  }
+}
+
+variable "rerank_model_arn" {
+  description = "Bedrock reranking model for hybrid retrieval, for example arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0. Empty: no reranking, no Rerank permission and no bedrock-agent-runtime endpoint."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.rerank_model_arn == "" || can(regex("^arn:aws[a-z-]*:bedrock:[a-z0-9-]+:([0-9]{12})?:(foundation-model|inference-profile|application-inference-profile)/[A-Za-z0-9.:_-]+$", var.rerank_model_arn))
+    error_message = "rerank_model_arn must be a Bedrock foundation-model or inference-profile ARN."
+  }
+}
+
+variable "retrieval_settings" {
+  description = "Bounds for hybrid retrieval; anything left out keeps the application default. Keys: candidates_per_leg (30), rerank_candidates (20), rrf_k (60), budget_ms (8000), rerank_timeout_ms (3000), rerank_document_chars (4000), rerank_input_chars (60000), lexical_timeout_ms (3000), lexical_max_terms (32), embedding_timeout_ms (3000), stage_workers (8), stage_queue (8)."
+  type        = map(number)
+  default     = {}
+}
+
 # -- knowledge ingestion -----------------------------------------------------------------------
 
 variable "ingestion_routes" {

@@ -173,6 +173,29 @@ data "aws_iam_policy_document" "agent" {
     resources = ["arn:${local.partition}:bedrock:${var.region}::foundation-model/${var.embedding_model_id}"]
   }
 
+  # Reranking for hybrid retrieval, for the capabilities that can read knowledge at all.
+  # bedrock:Rerank has no resource type to scope to; the model it may use is named by the
+  # InvokeModel statement that the same call requires.
+  dynamic "statement" {
+    for_each = local.rerank_enabled && contains(lookup(var.agent_secret_types, each.key, []), "knowledge") ? [1] : []
+
+    content {
+      sid       = "Rerank"
+      actions   = ["bedrock:Rerank"]
+      resources = ["*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = local.rerank_enabled && contains(lookup(var.agent_secret_types, each.key, []), "knowledge") ? [1] : []
+
+    content {
+      sid       = "RerankModel"
+      actions   = ["bedrock:InvokeModel"]
+      resources = [var.rerank_model_arn]
+    }
+  }
+
   # Only this environment's connection secrets, and only the binding types this capability
   # uses. A binding of any other type resolves to an access-denied error at the secret store.
   dynamic "statement" {
@@ -256,6 +279,9 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
     AIDLC_DEPLOY_EMBEDDING_MODEL_ID   = var.embedding_model_id
     AIDLC_DEPLOY_EMBEDDING_DIMENSIONS = tostring(var.embedding_dimensions)
     AIDLC_DEPLOY_EMBEDDING_PROFILE    = var.embedding_profile
+    AIDLC_DEPLOY_RETRIEVAL_MODE       = var.retrieval_mode
+    AIDLC_DEPLOY_RERANK_MODEL_ARN     = var.rerank_model_arn
+    AIDLC_DEPLOY_RETRIEVAL_SETTINGS   = jsonencode(var.retrieval_settings)
   }
 
   depends_on = [
@@ -275,5 +301,18 @@ locals {
   }
   agent_runtime_ids = {
     for capability, runtime in aws_bedrockagentcore_agent_runtime.agent : capability => runtime.agent_runtime_id
+  }
+}
+
+# -- hybrid retrieval ----------------------------------------------------------------------------
+
+locals {
+  rerank_enabled = var.rerank_model_arn != ""
+}
+
+check "reranking_needs_hybrid_retrieval" {
+  assert {
+    condition     = var.rerank_model_arn == "" || var.retrieval_mode == "hybrid"
+    error_message = "rerank_model_arn is set but retrieval_mode is not \"hybrid\": the agents would refuse to start."
   }
 }

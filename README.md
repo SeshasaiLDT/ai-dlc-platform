@@ -175,6 +175,10 @@ Embed v4 on Amazon Bedrock and publishes them atomically to the same pgvector
 table. It is tested offline and against local PostgreSQL with pgvector, and has
 not been deployed.
 
+[Hybrid knowledge retrieval](docs/operations/hybrid-retrieval.md) adds opt-in
+BM25 search, rank fusion and Bedrock reranking to the same port; it is tested
+on PostgreSQL with pgvector and has not been deployed.
+
 ## Security, quality and operations
 
 Epic AIDLC-11. Nothing described here has been applied to an AWS account; see

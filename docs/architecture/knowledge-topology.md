@@ -154,6 +154,15 @@ question 2). The binding has no field for embedding profile or index hints
 yet; adding `embedding_profile` to `KnowledgeBinding` is the expected follow-up
 when the adapter is built.
 
+### Hybrid retrieval
+
+With `retrieval_mode = "hybrid"` the same authorized queries also run a BM25
+statement over the same relation, and the two candidate lists are fused and
+optionally reranked. Authorization, the required filters and the check of every
+returned row are unchanged and apply to both statements. Lexical statistics are
+kept per initiative and source, so a shared table does not share ranking. See
+[Hybrid knowledge retrieval](../operations/hybrid-retrieval.md).
+
 ## Topology comparison
 
 | | One shared table | Table/partition per initiative | Two company-wide clusters (code, documents) | Instance per team |

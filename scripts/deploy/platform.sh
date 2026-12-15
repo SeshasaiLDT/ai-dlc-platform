@@ -7,7 +7,9 @@
 #   plan [build]          write a reviewable plan (tfplan) for a build; changes nothing
 #   apply                 apply the plan written by `plan`; asks for typed confirmation
 #   images                build the images from the checked-out develop commit and publish them
-#   database              apply the knowledge schema and set the reader and writer credentials
+#   database              apply the knowledge schema (vector search, ingestion and lexical
+#                         search), backfill the lexical columns, and set the reader and
+#                         writer credentials
 #   smoke                 read-only checks against the deployed environment
 #   builds                list published builds (for promotion and rollback)
 #
@@ -155,6 +157,41 @@ cmd_builds() {
 # Runs SQL through the RDS Data API, authenticated by the master secret's ARN: no network path
 # into the VPC and no credential on this machine. The reader's password is generated here,
 # set on the role, written to Secrets Manager, and never echoed.
+# Brings the chunks stored before lexical search existed into its corpus, 500 per statement,
+# and returns only when none is left. $1 names a function that runs one SQL statement and
+# prints the integer it returns.
+#
+# knowledge.lexical_backfill skips rows another transaction has locked, so a batch that changes
+# nothing does not mean nothing is left: an ingestion replacing those rows produces the same 0.
+# Only the count of pending rows ends the loop. While rows remain and a batch changes none of
+# them, the wait doubles from AIDLC_BACKFILL_WAIT_SECONDS (2) up to a minute; after
+# AIDLC_BACKFILL_ATTEMPTS (6) such batches in a row the command fails, about a minute in all.
+lexical_backfill() {
+  local number="$1" changed pending total=0 batches=0 idle=0
+  local attempts="${AIDLC_BACKFILL_ATTEMPTS:-6}" first="${AIDLC_BACKFILL_WAIT_SECONDS:-2}" delay
+  delay="$first"
+  while :; do
+    changed="$("$number" 'SELECT knowledge.lexical_backfill(500)')"
+    case "$changed" in ''|*[!0-9]*) die "the lexical backfill returned no count; no credential was changed. Run this command again." ;; esac
+    if [ "$changed" -gt 0 ]; then
+      total=$((total + changed)); batches=$((batches + 1)); idle=0; delay="$first"
+      [ "$batches" -lt 20000 ] || die "the lexical backfill did not finish after $total chunks; no credential was changed. Run this command again."
+      continue
+    fi
+    pending="$("$number" 'SELECT count(*) FROM knowledge.chunks WHERE lexical_tf IS NULL')"
+    case "$pending" in ''|*[!0-9]*) die "the pending lexical count could not be read; no credential was changed. Run this command again." ;; esac
+    if [ "$pending" -eq 0 ]; then
+      echo "Lexical backfill complete: $total chunks updated, 0 pending."
+      return 0
+    fi
+    idle=$((idle + 1))
+    [ "$idle" -lt "$attempts" ] || die "the lexical backfill is incomplete: $pending chunks are still pending, locked by another transaction (an ingestion in progress?), after $total were updated. No credential was changed. Run this command again when that transaction has finished."
+    echo "Lexical backfill: $pending chunks pending but locked by another transaction; retrying in ${delay}s ($idle of $attempts)." >&2
+    sleep "$delay"
+    delay=$((delay * 2)); [ "$delay" -le 60 ] || delay=60
+  done
+}
+
 cmd_database() {
   context
   local info cluster master database
@@ -165,7 +202,7 @@ cmd_database() {
     --database "$database" --sql "$1" >/dev/null; }
 
   local schema
-  for schema in knowledge.sql knowledge-ingestion.sql; do
+  for schema in knowledge.sql knowledge-ingestion.sql knowledge-lexical.sql; do
   python3 - "$ROOT/infrastructure/database/$schema" <<'PY' | while IFS= read -r -d '' statement; do run_sql "$statement"; done
 import sys
 for statement in open(sys.argv[1]).read().split("\n--;\n"):
@@ -175,6 +212,12 @@ for statement in open(sys.argv[1]).read().split("\n--;\n"):
 PY
   done
   echo "Schema applied."
+
+  # Every existing chunk joins the lexical corpus before any credential below is changed. If
+  # the backfill cannot finish, the command stops here and nothing has been rotated.
+  number() { aws rds-data execute-statement --resource-arn "$cluster" --secret-arn "$master" \
+    --database "$database" --sql "$1" --query 'records[0][0].longValue' --output text; }
+  lexical_backfill number
 
   local host
   host="$(aws rds describe-db-clusters --db-cluster-identifier "$cluster" \
@@ -264,8 +307,11 @@ cmd_smoke() {
   echo "Smoke checks passed for build $(tf output -raw build_id)."
 }
 
+# Sourced rather than run (the tests do this to call one function): define and stop.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+
 command="${1:-}"; shift || true
 case "$command" in
   init|plan|apply|images|database|smoke|builds) "cmd_$command" "$@" ;;
-  *) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

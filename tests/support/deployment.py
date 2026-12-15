@@ -296,18 +296,33 @@ def render_seed(tmp_path: Path, subjects: dict[str, str], developer_permissions=
 
 
 class StagingWorld:
-    def __init__(self, tmp_path: Path, *, detach: bool = True, developer_permissions=()) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        detach: bool = True,
+        developer_permissions=(),
+        environ: dict[str, str] | None = None,
+        bedrock=None,
+        rerank=None,
+        connect=None,
+        connection: dict | None = None,
+    ) -> None:
+        """``connect`` switches knowledge to the deployed composition over a real database:
+        the agents then build their own search, embedder, reranker and hybrid retriever from
+        ``environ``, exactly as ``ai_dlc.deployment.agents.dependencies`` does."""
         tmp_path.mkdir(parents=True, exist_ok=True)
         self.identity = Identity()
         self.bedrock, self.postgres, self.secrets = (
-            FakeBedrock(),
+            bedrock or FakeBedrock(),
             FakePostgres(),
             FakeSecretsManager(),
         )
         self.secrets.rotate(
             SECRET_NAME,
-            {"username": "aidlc_reader", "password": DB_PASSWORD, "host": "db.internal.test",
-             "port": 5432, "dbname": "knowledge", "engine": "postgres"},
+            connection
+            or {"username": "aidlc_reader", "password": DB_PASSWORD, "host": "db.internal.test",
+                "port": 5432, "dbname": "knowledge", "engine": "postgres"},
         )  # fmt: skip
         self.postgres.add(INITIATIVE, "architecture", "Confirmations call the email provider.")
         self.clients = AwsClients(
@@ -315,6 +330,7 @@ class StagingWorld:
             s3=LocalS3Client(PAYLOADS, ARTIFACTS, CONFIG),
             secretsmanager=self.secrets,
             bedrock_runtime=self.bedrock,
+            bedrock_agent_runtime=rerank,
         )
         seed_path = render_seed(
             tmp_path, {"developer": "dana", "viewer": "vic"}, developer_permissions
@@ -335,6 +351,7 @@ class StagingWorld:
                 {c.value: f"https://{host}/" for c, host in hosts.items()}
             ),
             "AIDLC_DEPLOY_EMBEDDING_MODEL_ID": "embed-model.v2",
+            **(environ or {}),
         }
         self.config = load_config(self.environ)
         self.seed = load_seed(self.config.seed_uri)
@@ -342,18 +359,26 @@ class StagingWorld:
             self.config, self.seed, self.clients, jwks=self.identity.jwks
         )
         (tmp_path / "workspaces").mkdir(exist_ok=True)
-        self.search = PgVectorSearch(
-            self.platform.secrets(ResourceType.KNOWLEDGE),
-            BedrockEmbedder(
-                self.bedrock, model_id="embed-model.v2", dimensions=1024, profile="titan-v2-1024"
-            ),
-            self.postgres.connect,
-        )
+        self.search = None
+        if connect is None:
+            self.search = PgVectorSearch(
+                self.platform.secrets(ResourceType.KNOWLEDGE),
+                BedrockEmbedder(
+                    self.bedrock,
+                    model_id="embed-model.v2",
+                    dimensions=1024,
+                    profile="titan-v2-1024",
+                ),
+                self.postgres.connect,
+            )
         self.dispatch = Dispatch()
         self.hosts: dict[Capability, CapabilityHost] = {}
         for capability, host_name in hosts.items():
             dependencies = build_agent_dependencies(
-                self.platform, vector_search=self.search, workspace_root=tmp_path / "workspaces"
+                self.platform,
+                vector_search=self.search,
+                workspace_root=tmp_path / "workspaces",
+                **({} if connect is None else {"connect": connect}),
             )
             host = CapabilityHost(
                 CapabilityHostConfig(
