@@ -219,7 +219,7 @@ variable "rerank_model_arn" {
 }
 
 variable "retrieval_settings" {
-  description = "Bounds for hybrid retrieval; anything left out keeps the application default. Keys: candidates_per_leg (30), rerank_candidates (20), rrf_k (60), budget_ms (8000), rerank_timeout_ms (3000), rerank_document_chars (4000), rerank_input_chars (60000), lexical_timeout_ms (3000), lexical_max_terms (32)."
+  description = "Bounds for hybrid retrieval; anything left out keeps the application default. Keys: candidates_per_leg (30), rerank_candidates (20), rrf_k (60), budget_ms (8000), rerank_timeout_ms (3000), rerank_document_chars (4000), rerank_input_chars (60000), lexical_timeout_ms (3000), lexical_max_terms (32), embedding_timeout_ms (3000), stage_workers (8), stage_queue (8)."
   type        = map(number)
   default     = {}
 }

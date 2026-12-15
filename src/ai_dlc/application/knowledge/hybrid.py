@@ -18,14 +18,26 @@ Stages degrade one at a time and say so (``RetrievalTrace.degraded``):
   documents it was given -> the fused order is returned.
 
 Authorization and isolation failures are never degraded. They raise.
+
+Time and capacity. A request waits for its stages only until its deadline, but a thread that is
+already inside a model or database call cannot be interrupted. So three things bound what a
+stalled stage can hold on to:
+
+* every stage is handed the request's ``Deadline`` and starts no new model call, connection or
+  statement once it has passed;
+* each stage (semantic, lexical, rerank) has its own ``StagePool``: a fixed number of workers
+  and of waiting places. A stage that is full refuses new work at once (``*_busy``) instead of
+  queueing it, and stalled embeddings can never occupy a worker a lexical search needs;
+* work that waited in a pool past its deadline is dropped when a worker reaches it, unstarted.
 """
 
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
@@ -43,6 +55,13 @@ SEMANTIC_UNAVAILABLE, SEMANTIC_TIMEOUT = "semantic_unavailable", "semantic_timeo
 LEXICAL_UNAVAILABLE, LEXICAL_TIMEOUT = "lexical_unavailable", "lexical_timeout"
 RERANK_UNAVAILABLE, RERANK_TIMEOUT = "rerank_unavailable", "rerank_timeout"
 RERANK_INVALID, RERANK_NO_BUDGET = "rerank_invalid_response", "rerank_skipped_no_budget"
+# A stage had no free worker or waiting place: earlier requests are still inside it.
+SEMANTIC_BUSY, LEXICAL_BUSY, RERANK_BUSY = "semantic_busy", "lexical_busy", "rerank_busy"
+# A binding's mandatory filters narrow the corpus below the stored statistics, and BM25 over
+# exactly that corpus could not be computed in time. The source gets no lexical candidates.
+LEXICAL_SCOPE_TIMEOUT = "lexical_scope_timeout"
+#: What a search adapter may report for one source in place of its hits.
+SCOPE_REASONS = frozenset({LEXICAL_SCOPE_TIMEOUT})
 
 
 class HybridSettings(ContractModel):
@@ -63,20 +82,102 @@ class HybridSettings(ContractModel):
     # Lexical leg: its own statement timeout, and the most distinct question terms it scores.
     lexical_timeout_ms: int = Field(default=3000, ge=100, le=30_000)
     lexical_max_terms: int = Field(default=32, ge=1, le=64)
+    # Query embedding: the read timeout of one attempt of the retrieval client's model call.
+    embedding_timeout_ms: int = Field(default=3000, ge=100, le=30_000)
+    # Per stage (semantic, lexical, rerank): calls that may run at once, and calls that may wait
+    # for a worker. A stage with neither free answers "busy" without queueing.
+    stage_workers: int = Field(default=8, ge=1, le=64)
+    stage_queue: int = Field(default=8, ge=0, le=256)
 
     @model_validator(mode="after")
     def valid(self):
-        if self.rerank_timeout_ms > self.budget_ms or self.lexical_timeout_ms > self.budget_ms:
+        stages = (self.rerank_timeout_ms, self.lexical_timeout_ms, self.embedding_timeout_ms)
+        if any(timeout > self.budget_ms for timeout in stages):
             raise ValueError("a stage timeout cannot exceed the request budget")
         return self
 
 
+class StageExpired(Exception):
+    """The request's deadline passed before this piece of work was started."""
+
+
+class StageBusy(Exception):
+    """The stage has no free worker and no free waiting place."""
+
+
+class Deadline:
+    """The moment a request stops waiting for its stages."""
+
+    __slots__ = ("_at", "_clock")
+
+    def __init__(self, at: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self._at, self._clock = at, clock
+
+    def remaining(self) -> float:
+        """Seconds left; zero or less once the deadline has passed."""
+        return self._at - self._clock()
+
+    @property
+    def expired(self) -> bool:
+        return self.remaining() <= 0
+
+    def check(self) -> None:
+        """Call before starting anything new: a model call, a connection, a statement."""
+        if self.expired:
+            raise StageExpired
+
+
+@dataclass(frozen=True)
+class ScopeDegraded:
+    """Returned by a search leg in place of one source's hits: that source was not searched."""
+
+    reason: str
+
+
+class StagePool:
+    """One stage's capacity: ``workers`` running calls and ``queue`` waiting ones, no more.
+
+    Admission never blocks. Work that is still waiting when its deadline passes is not started:
+    the worker that reaches it raises ``StageExpired`` instead of calling it.
+    """
+
+    def __init__(
+        self, name: str, workers: int, queue: int, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"knowledge-{name}")
+        self._places = threading.BoundedSemaphore(workers + queue)
+        self._clock = clock
+
+    def submit(self, deadline: Deadline, call: Callable[[], object]) -> Future:
+        """A future of ``(result, milliseconds the call ran)``; ``StageBusy`` when full."""
+        if not self._places.acquire(blocking=False):
+            raise StageBusy
+
+        def run():
+            deadline.check()
+            started = self._clock()
+            return call(), (self._clock() - started) * 1000.0
+
+        try:
+            future = self._pool.submit(run)
+        except BaseException:
+            self._places.release()
+            raise
+        # Runs when the call ends and also when it is cancelled while still waiting.
+        future.add_done_callback(lambda _: self._places.release())
+        return future
+
+
 class CandidateSearch(Protocol):
-    """Both search legs over already-authorized queries. One list of hits per query."""
+    """Both search legs over already-authorized queries. One list of hits per query.
 
-    def semantic(self, queries: Sequence): ...
+    ``deadline`` is the request's: a leg starts no model call and no source query after it. In
+    place of one source's hits a leg may return ``ScopeDegraded``.
+    """
 
-    def lexical(self, queries: Sequence): ...
+    def semantic(self, queries: Sequence, *, deadline: Deadline | None = None): ...
+
+    def lexical(self, queries: Sequence, *, deadline: Deadline | None = None): ...
 
 
 class RerankFailure(Exception):
@@ -227,7 +328,7 @@ def validated_ranking(result: object, size: int) -> list[tuple[int, float]]:
 
 
 class HybridRetriever:
-    """Runs the stages after authorization. Stateless between requests."""
+    """Runs the stages after authorization. Holds no request state between requests."""
 
     def __init__(
         self,
@@ -236,25 +337,19 @@ class HybridRetriever:
         settings: HybridSettings | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
-        workers: int = 8,
     ) -> None:
         self._search, self._reranker = search, reranker
         self.settings = settings or HybridSettings()
         self._clock = clock
-        # Stages run on worker threads so the request can stop waiting at its deadline. A stage
-        # that is abandoned still ends by itself: each has its own statement or client timeout.
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="knowledge")
+        # One pool per stage, so a stage that stalls fills only its own workers and places.
+        self._stages = {
+            name: StagePool(name, self.settings.stage_workers, self.settings.stage_queue, clock)
+            for name in (*LEGS, "rerank")
+        }
 
     @property
     def mode(self) -> str:
         return "hybrid_rerank" if self._reranker is not None else "hybrid"
-
-    def _timed(self, call: Callable[[], object]) -> Future:
-        def run():
-            started = self._clock()
-            return call(), (self._clock() - started) * 1000.0
-
-        return self._pool.submit(run)
 
     def retrieve(
         self,
@@ -265,23 +360,28 @@ class HybridRetriever:
         trace: RetrievalTrace,
     ) -> list[RetrievedChunk]:
         settings = self.settings
-        started = self._clock()
-        deadline = started + settings.budget_ms / 1000.0
+        deadline = Deadline(self._clock() + settings.budget_ms / 1000.0, self._clock)
         trace.rerank_model = getattr(self._reranker, "model", None)
         physical = [
             replace(query, top_k=settings.candidates_per_leg)  # type: ignore[type-var]
             for _, query in queries
         ]
-        futures = {
-            "semantic": self._timed(lambda: self._search.semantic(physical)),
-            "lexical": self._timed(lambda: self._search.lexical(physical)),
+        calls = {
+            "semantic": lambda: self._search.semantic(physical, deadline=deadline),
+            "lexical": lambda: self._search.lexical(physical, deadline=deadline),
         }
-        lists: dict[str, list[Candidate]] = {}
+        futures: dict[str, Future] = {}
         for leg in LEGS:
             try:
-                found, elapsed = futures[leg].result(timeout=max(deadline - self._clock(), 0.0))
-            except FutureTimeout:
-                futures[leg].cancel()
+                futures[leg] = self._stages[leg].submit(deadline, calls[leg])
+            except StageBusy:
+                trace.degraded.append(f"{leg}_busy")
+        lists: dict[str, list[Candidate]] = {}
+        for leg, future in futures.items():
+            try:
+                found, elapsed = future.result(timeout=max(deadline.remaining(), 0.0))
+            except (FutureTimeout, StageExpired, CancelledError):
+                future.cancel()  # drops it if it is still waiting; a running call ends by itself
                 trace.degraded.append(f"{leg}_timeout")
                 continue
             except Exception:  # noqa: BLE001 - a leg's failure is a code, never its detail
@@ -291,14 +391,23 @@ class HybridRetriever:
             if not isinstance(found, list | tuple) or len(found) != len(queries):
                 trace.degraded.append(f"{leg}_unavailable")
                 continue
-            candidates = []
+            candidates, answered = [], 0
             for (source, query), hits in zip(queries, found, strict=True):
+                if isinstance(hits, ScopeDegraded):
+                    known = hits.reason in SCOPE_REASONS and hits.reason.startswith(leg)
+                    reason = hits.reason if known else f"{leg}_unavailable"
+                    if reason not in trace.degraded:
+                        trace.degraded.append(reason)
+                    continue
+                answered += 1
                 # Isolation is checked here, on every candidate, before fusion or reranking.
                 for raw in list(hits)[: settings.candidates_per_leg]:
                     hit = check(raw, query)
                     candidates.append(
                         Candidate(chunk_identity(source, hit.metadata), source, hit, hit.score)
                     )
+            if not answered:
+                continue  # every source was degraded: this leg has nothing to contribute
             lists[leg] = ranked(candidates, settings.candidates_per_leg)
             trace.candidates[leg] = len(lists[leg])
         if not lists:
@@ -324,7 +433,7 @@ class HybridRetriever:
         self,
         request: RetrievalRequest,
         fused: list[Candidate],
-        deadline: float,
+        deadline: Deadline,
         trace: RetrievalTrace,
     ) -> list[Candidate]:
         if self._reranker is None:
@@ -332,16 +441,24 @@ class HybridRetriever:
         chosen, texts = shortlist(fused, self.settings)
         if len(chosen) < 2:
             return fused  # nothing to reorder
-        allowed = min(self.settings.rerank_timeout_ms / 1000.0, deadline - self._clock())
+        allowed = min(self.settings.rerank_timeout_ms / 1000.0, deadline.remaining())
         if allowed < 0.05:
             trace.degraded.append(RERANK_NO_BUDGET)
             return fused
+        reranker = self._reranker
+        try:
+            future = self._stages["rerank"].submit(
+                deadline, lambda: reranker.rerank(request.query, texts)
+            )
+        except StageBusy:
+            trace.degraded.append(RERANK_BUSY)
+            return fused
         trace.candidates["rerank_input"] = len(chosen)
         started = self._clock()
-        future = self._pool.submit(self._reranker.rerank, request.query, texts)
         try:
-            ranking = validated_ranking(future.result(timeout=allowed), len(chosen))
-        except FutureTimeout:
+            answer, _ = future.result(timeout=allowed)
+            ranking = validated_ranking(answer, len(chosen))
+        except (FutureTimeout, StageExpired, CancelledError):
             future.cancel()
             trace.degraded.append(RERANK_TIMEOUT)
             return fused

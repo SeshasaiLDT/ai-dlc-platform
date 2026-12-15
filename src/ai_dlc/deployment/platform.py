@@ -57,6 +57,8 @@ class AwsClients:
     s3: Any
     secretsmanager: Any | None = None
     bedrock_runtime: Any | None = None
+    # bedrock-runtime with retrieval's own short timeouts, for query embeddings.
+    bedrock_retrieval: Any | None = None
     # The Bedrock Rerank API; built only when a reranking model is configured.
     bedrock_agent_runtime: Any | None = None
     agentcore_control: Any | None = None

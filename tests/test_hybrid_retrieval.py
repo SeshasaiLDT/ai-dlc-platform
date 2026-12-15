@@ -6,21 +6,34 @@ SQL does, and the whole path as deployed, is in ``tests/test_hybrid_retrieval_po
 
 import json
 import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 
-from ai_dlc.adapters.knowledge.pgvector import build_lexical_statement, build_statement
+from ai_dlc.adapters.knowledge.pgvector import (
+    PgVectorSearch,
+    build_lexical_statement,
+    build_statement,
+    lexical_scope_is_filtered,
+)
 from ai_dlc.adapters.knowledge.rerank import BedrockReranker, parse_results
 from ai_dlc.application.knowledge import Hit, KnowledgeError, RetrievalRequest
 from ai_dlc.application.knowledge.hybrid import (
     Candidate,
+    Deadline,
     HybridRetriever,
     HybridSettings,
     LegsUnavailable,
     RerankFailure,
     RetrievalTrace,
+    ScopeDegraded,
+    StageBusy,
+    StageExpired,
+    StagePool,
     chunk_identity,
     ranked,
     reciprocal_rank_fusion,
@@ -86,10 +99,10 @@ class Store:
             for q in queries
         ]
 
-    def semantic(self, queries):
+    def semantic(self, queries, *, deadline=None):
         return self._leg("semantic", queries)
 
-    def lexical(self, queries):
+    def lexical(self, queries, *, deadline=None):
         return self._leg("lexical", queries)
 
 
@@ -109,6 +122,9 @@ class Scripted:
 
 
 def run(store, reranker=None, *, sources=("architecture",), top_k=5, settings=None, **changes):
+    if "budget_ms" in changes:  # a short budget shortens the stage timeouts left unset
+        for stage in ("embedding_timeout_ms", "rerank_timeout_ms", "lexical_timeout_ms"):
+            changes.setdefault(stage, min(3000, changes["budget_ms"]))
     retriever = HybridRetriever(store, reranker, settings or HybridSettings(**changes))
     request = RetrievalRequest(
         initiative_id=INITIATIVE, sources=sources, query="question", top_k=top_k
@@ -341,7 +357,7 @@ def test_no_rerank_call_is_started_once_the_request_budget_is_spent():
     store = fixture_store(4)
     original = store.semantic
 
-    def slow(queries):
+    def slow(queries, *, deadline=None):
         now[0] += 0.49  # the search used all but 10 ms of a 500 ms budget
         return original(queries)
 
@@ -350,7 +366,9 @@ def test_no_rerank_call_is_started_once_the_request_budget_is_spent():
     retriever = HybridRetriever(
         store,
         reranker,
-        HybridSettings(budget_ms=500, rerank_timeout_ms=400, lexical_timeout_ms=400),
+        HybridSettings(
+            budget_ms=500, rerank_timeout_ms=400, lexical_timeout_ms=400, embedding_timeout_ms=400
+        ),
         clock=lambda: now[0],
     )
     trace = RetrievalTrace(initiative_id=INITIATIVE, mode=retriever.mode)
@@ -392,9 +410,323 @@ def test_with_no_leg_left_the_request_fails_rather_than_returning_nothing():
 
 def test_a_leg_that_answers_with_the_wrong_shape_is_unavailable_not_trusted():
     store = Store({"architecture": [hit("s", 0.9)]}, {})
-    store.lexical = lambda queries: [[], []]  # two lists for one query
+    store.lexical = lambda queries, deadline=None: [[], []]  # two lists for one query
     chunks, trace = run(store)
     assert names(chunks) == ["s"] and trace.degraded == ["lexical_unavailable"]
+
+
+# -- a stalled stage cannot starve the others ----------------------------------------------------
+
+
+class Stalling(Store):
+    """A store whose embeddings hang until released. Lexical search stays healthy."""
+
+    def __init__(self):
+        super().__init__({"architecture": [hit("s", 0.9)]}, {"architecture": [hit("l", 4.0)]})
+        self.release, self.embeddings = threading.Event(), []
+
+    def semantic(self, queries, *, deadline=None):
+        self.embeddings.append(threading.current_thread().name)
+        self.release.wait(30)
+        return super().semantic(queries)
+
+
+def test_overlapping_stalled_embeddings_leave_lexical_search_available_within_the_budget():
+    """Two workers and one waiting place per stage; every embedding call hangs.
+
+    Each request still answers from the lexical leg inside its own budget, however many
+    embeddings are stuck. Requests beyond the stage's capacity are refused at once instead of
+    queueing behind work that will never be awaited, and nothing that waited past its deadline
+    is started when the stall ends.
+    """
+    budget = 0.5
+    store = Stalling()
+    retriever = HybridRetriever(
+        store,
+        None,
+        HybridSettings(
+            budget_ms=500, rerank_timeout_ms=400, lexical_timeout_ms=400,
+            embedding_timeout_ms=400, stage_workers=2, stage_queue=1,
+        ),
+    )  # fmt: skip
+
+    def one(barrier):
+        barrier.wait(5)
+        trace = RetrievalTrace(initiative_id=INITIATIVE, mode=retriever.mode)
+        request = RetrievalRequest(initiative_id=INITIATIVE, sources=("architecture",), query="q")
+        started = time.monotonic()
+        chunks = retriever.retrieve(
+            request, [("architecture", query())], check=KnowledgeService._checked, trace=trace
+        )
+        return names(chunks), tuple(trace.degraded), time.monotonic() - started
+
+    def wave(size=3):
+        barrier = threading.Barrier(size)
+        with ThreadPoolExecutor(max_workers=size) as callers:
+            return [f.result(10) for f in [callers.submit(one, barrier) for _ in range(size)]]
+
+    first, second = wave(), wave()
+    assert not store.release.is_set()  # every answer below came while the embeddings hung
+    for found, _, elapsed in first + second:
+        assert found == ["l"]  # the lexical leg answered every request
+        assert elapsed < budget + 0.5
+    # First wave: two embeddings run, one waits; all three are abandoned at the deadline.
+    assert Counter(reasons for _, reasons, _ in first) == {("semantic_timeout",): 3}
+    # Second wave: both workers are still stuck. One request takes the waiting place the first
+    # wave gave back; the other two are refused without waiting.
+    assert Counter(reasons for _, reasons, _ in second) == {
+        ("semantic_timeout",): 1,
+        ("semantic_busy",): 2,
+    }
+    assert len(store.embeddings) == 2  # only the two workers ever started an embedding
+    assert len(store.seen["lexical"]) == 6
+
+    # The stall ends. Nothing that was queued and abandoned starts now.
+    store.release.set()
+    for _ in range(100):  # the two stuck workers finish and capacity returns
+        found, reasons, _ = one(threading.Barrier(1))
+        if not reasons:
+            break
+        time.sleep(0.02)
+    assert found == ["l", "s"] and reasons == ()
+    assert len(store.embeddings) == 3  # the two that hung and this one
+
+
+def test_work_that_waited_past_its_deadline_is_never_started():
+    now = [0.0]
+    pool = StagePool("semantic", workers=1, queue=1, clock=lambda: now[0])
+    release, calls = threading.Event(), []
+
+    def stuck():
+        calls.append("stuck")
+        release.wait(30)
+        return "late"
+
+    running = pool.submit(Deadline(10.0, lambda: now[0]), stuck)
+    waiting = pool.submit(Deadline(1.0, lambda: now[0]), lambda: calls.append("stale"))
+    with pytest.raises(StageBusy):  # one running, one waiting: full, and refused without waiting
+        pool.submit(Deadline(10.0, lambda: now[0]), lambda: calls.append("refused"))
+    now[0] = 2.0  # the waiting request's deadline passes while the worker is still stuck
+    release.set()
+    assert running.result(5)[0] == "late"
+    with pytest.raises(StageExpired):
+        waiting.result(5)
+    assert calls == ["stuck"]
+    # Both places are free again.
+    assert pool.submit(Deadline(10.0, lambda: now[0]), lambda: "next").result(5)[0] == "next"
+
+
+def test_a_stalled_reranker_fills_only_its_own_stage():
+    release = threading.Event()
+    reranker = Scripted(lambda documents: release.wait(30) and [])
+    retriever = HybridRetriever(
+        fixture_store(4),
+        reranker,
+        HybridSettings(
+            budget_ms=500, rerank_timeout_ms=100, lexical_timeout_ms=400,
+            embedding_timeout_ms=400, stage_workers=1, stage_queue=0,
+        ),
+    )  # fmt: skip
+    seen = []
+    for _ in range(3):
+        trace = RetrievalTrace(initiative_id=INITIATIVE, mode=retriever.mode)
+        request = RetrievalRequest(initiative_id=INITIATIVE, sources=("architecture",), query="q")
+        chunks = retriever.retrieve(
+            request, [("architecture", query())], check=KnowledgeService._checked, trace=trace
+        )
+        assert names(chunks) == ["a0", "a1", "a2", "a3"]  # both search legs keep answering
+        seen.append(trace.degraded)
+    release.set()
+    assert seen == [["rerank_timeout"], ["rerank_busy"], ["rerank_busy"]]
+    assert len(reranker.calls) == 1
+
+
+class Embedding:
+    profile, model_id = "cohere-embed-v4-1024", "cohere.embed-v4:0"
+
+    def __init__(self, clock=None, takes=0.0):
+        self.calls, self._clock, self._takes = 0, clock, takes
+
+    def embed(self, text):
+        self.calls += 1
+        if self._clock is not None:
+            self._clock[0] += self._takes
+        return [0.1] * 4
+
+
+class Rows:
+    """Stands in for the secret store and the driver: records what would have been run."""
+
+    def __init__(self, error=None):
+        self.connections, self.statements, self.error = 0, [], error
+
+    def with_rotation(self, resource_type, alias, *, initiative_id, use):
+        return use(object())
+
+    def connect(self, secret):
+        self.connections += 1
+        return self
+
+    def cursor(self):
+        return self
+
+    def execute(self, sql, parameters=()):
+        self.statements.append(sql)
+        if self.error is not None and "lexical_terms" in sql:
+            raise self.error
+
+    def fetchall(self):
+        return []
+
+    def rollback(self):
+        pass
+
+    close = rollback
+
+
+def test_an_expired_request_starts_no_embedding_connection_or_statement():
+    now = [0.0]
+    rows, embedding = Rows(), Embedding(now, takes=0.6)
+    search = PgVectorSearch(rows, embedding, rows.connect, statement_timeout_ms=8000)
+    queries = [query("architecture"), query("codebase")]
+
+    # Already expired: no model call at all.
+    with pytest.raises(StageExpired):
+        search.semantic(queries, deadline=Deadline(0.0, lambda: now[0]))
+    with pytest.raises(StageExpired):
+        search.lexical(queries, deadline=Deadline(0.0, lambda: now[0]))
+    assert embedding.calls == 0 and rows.connections == 0
+
+    # The embedding used up the budget: no connection is opened for either source.
+    with pytest.raises(StageExpired):
+        search.semantic(queries, deadline=Deadline(0.5, lambda: now[0]))
+    assert embedding.calls == 1 and rows.connections == 0 and rows.statements == []
+
+    # Time left: each statement may run for what remains and no longer.
+    now[0] = 0.0
+    search.semantic(queries, deadline=Deadline(2.0, lambda: now[0]))  # 1.4 s left after embedding
+    search.lexical(queries, deadline=Deadline(1.0, lambda: now[0]))  # 0.4 s left, under its 3 s
+    timeouts = [sql.rsplit(" ", 1)[1] for sql in rows.statements if "statement_timeout" in sql]
+    assert timeouts == ["1400", "1400", "400", "400"]
+
+    # Without a deadline (the semantic-only path) the configured bounds apply unchanged.
+    rows.statements.clear()
+    search.search(queries[0])
+    assert "SET LOCAL statement_timeout = 8000" in rows.statements
+
+
+def test_the_deadline_is_handed_to_both_search_legs():
+    store, seen = fixture_store(2), {}
+    for leg in ("semantic", "lexical"):
+        original = getattr(store, leg)
+
+        def recording(queries, *, deadline=None, leg=leg, original=original):
+            seen[leg] = deadline
+            return original(queries)
+
+        setattr(store, leg, recording)
+    run(store, budget_ms=1000)
+    assert seen["semantic"] is seen["lexical"] and isinstance(seen["semantic"], Deadline)
+    assert 0 < seen["semantic"].remaining() <= 1.0
+
+
+def test_retrieval_embeds_through_its_own_bounded_client_not_the_generation_client():
+    pytest.importorskip("boto3")
+    from ai_dlc.deployment import agents
+
+    retrieval = agents.retrieval_client("us-east-1", 3000)
+    config = retrieval.meta.config
+    assert retrieval.meta.service_model.service_name == "bedrock-runtime"
+    assert (config.connect_timeout, config.read_timeout) == (2.0, 3.0)
+    assert config.retries == {"total_max_attempts": 2, "mode": "standard"}
+    # The shared client that generates text keeps its own, much longer, settings.
+    shared = agents.boto_clients("us-east-1", "bedrock-runtime")["bedrock-runtime"].meta.config
+    assert (shared.connect_timeout, shared.read_timeout) == (5, 120)
+    # botocore counts ``max_attempts: 3`` as three retries after the first call.
+    assert shared.retries == {"mode": "standard", "total_max_attempts": 4}
+    rerank = agents.rerank_client("us-east-1", 3000).meta.config
+    assert rerank.read_timeout == 3.0 and rerank.retries["total_max_attempts"] == 1
+
+
+def test_the_agent_entry_point_builds_the_retrieval_client_from_the_embedding_timeout(monkeypatch):
+    from ai_dlc.deployment import agents
+
+    built, seen = [], {}
+    monkeypatch.setattr(
+        agents, "boto_clients", lambda region, *names: dict.fromkeys(names, "shared")
+    )
+    monkeypatch.setattr(
+        agents, "retrieval_client", lambda region, ms: built.append((region, ms)) or "retrieval"
+    )
+    monkeypatch.setattr(agents, "rerank_client", lambda region, ms: "rerank")
+    monkeypatch.setattr(agents, "load_seed", lambda uri, s3_client: "seed")
+    monkeypatch.setattr(agents, "build_platform", lambda config, seed, clients: clients)
+    monkeypatch.setattr(agents, "build_agent_dependencies", lambda clients: seen.update(c=clients))
+    environ = BASE | {
+        "AIDLC_DEPLOY_EMBEDDING_MODEL_ID": "cohere.embed-v4:0",
+        "AIDLC_DEPLOY_RETRIEVAL_MODE": "hybrid",
+        "AIDLC_DEPLOY_RETRIEVAL_SETTINGS": json.dumps({"embedding_timeout_ms": 1500}),
+    }
+    agents.dependencies(environ)
+    assert built == [("us-east-1", 1500)]
+    assert seen["c"].bedrock_retrieval == "retrieval" and seen["c"].bedrock_runtime == "shared"
+    assert seen["c"].bedrock_agent_runtime is None
+    # No embedding model, no knowledge retrieval, no retrieval client.
+    built.clear()
+    agents.dependencies(BASE | {"AIDLC_DEPLOY_EMBEDDING_MODEL_ID": ""})
+    assert built == [] and seen["c"].bedrock_retrieval is None
+
+
+# -- a source whose binding narrows the corpus --------------------------------------------------
+
+
+def test_one_source_without_lexical_statistics_degrades_alone_and_says_why():
+    store = Store(
+        {"architecture": [hit("s", 0.9)], "codebase": [hit("c", 0.8, source="codebase")]},
+        {"architecture": [hit("l", 4.0)]},
+    )
+    store.lexical = lambda queries, deadline=None: [
+        [hit("l", 4.0)],
+        ScopeDegraded("lexical_scope_timeout"),
+    ]
+    chunks, trace = run(store, sources=("architecture", "codebase"))
+    assert sorted(names(chunks)) == ["c", "l", "s"]  # the other source's lexical hits are kept
+    assert trace.degraded == ["lexical_scope_timeout"] and trace.outcome == "degraded"
+    assert trace.candidates["lexical"] == 1 and trace.candidates["semantic"] == 2
+
+    # Every source degraded: the lexical leg contributes nothing and semantic still answers.
+    store.lexical = lambda queries, deadline=None: [ScopeDegraded("lexical_scope_timeout")] * 2
+    chunks, trace = run(store, sources=("architecture", "codebase"))
+    assert sorted(names(chunks)) == ["c", "s"] and "lexical" not in trace.candidates
+    assert trace.degraded == ["lexical_scope_timeout"]
+
+    # A reason outside the closed set is not passed through to telemetry.
+    store.lexical = lambda queries, deadline=None: [[], ScopeDegraded("secret-db-host:5432")]
+    _, trace = run(store, sources=("architecture", "codebase"))
+    assert trace.degraded == ["lexical_unavailable"]
+
+
+def test_a_filtered_scope_that_times_out_is_degraded_and_never_scored_with_wider_statistics():
+    canceled = RuntimeError({"C": "57014", "M": "canceling statement due to statement timeout"})
+    rows = Rows(canceled)
+    search = PgVectorSearch(rows, Embedding(), rows.connect)
+    bound = replace(
+        query("codebase"),
+        required_filters=(*query("codebase").required_filters, ("repository", "travel-api")),
+    )
+    found = search.lexical([bound])
+    assert found == [ScopeDegraded("lexical_scope_timeout")]
+    # One attempt, with statistics computed from the filtered chunks: the stored per-source
+    # statistics are not read, before or after the timeout.
+    lexical = [sql for sql in rows.statements if "lexical_terms" in sql]
+    assert len(lexical) == 1 and "chunks_lexical_" not in lexical[0]
+    # The whole-source path has no narrower corpus to fall back from: its failure is the leg's.
+    with pytest.raises(RuntimeError):
+        search.lexical([query("codebase")])
+    # Any other error on a filtered scope is not reported as a timeout.
+    rows.error = RuntimeError({"C": "42P01"})
+    with pytest.raises(RuntimeError):
+        search.lexical([bound])
 
 
 # -- isolation is never degraded ---------------------------------------------------------------
@@ -431,12 +763,20 @@ def test_defaults_are_thirty_per_leg_twenty_to_the_reranker_and_an_eight_second_
     assert (settings.candidates_per_leg, settings.rerank_candidates, settings.rrf_k) == (30, 20, 60)
     assert (settings.budget_ms, settings.rerank_timeout_ms) == (8000, 3000)
     assert (settings.rerank_document_chars, settings.rerank_input_chars) == (4000, 60_000)
+    assert (settings.embedding_timeout_ms, settings.stage_workers, settings.stage_queue) == (
+        3000,
+        8,
+        8,
+    )
     for bad in (
         {"candidates_per_leg": 0},
         {"candidates_per_leg": 101},
         {"rerank_candidates": 0},
         {"budget_ms": 100},
         {"rerank_timeout_ms": 9000},  # longer than the budget
+        {"embedding_timeout_ms": 9000},
+        {"stage_workers": 0},
+        {"stage_queue": -1},
         {"rerank_input_chars": 10},
         {"unknown": 1},
     ):
@@ -639,6 +979,40 @@ def test_the_lexical_statement_carries_the_same_filters_as_the_vector_statement(
     assert '"knowledge"."chunks_lexical_corpus"' in lexical
     assert '"knowledge"."chunks_lexical_terms"' in lexical
     assert lexical_values[-1] == 30 and "ts_rank" not in lexical
+
+
+def test_mandatory_filters_beyond_the_source_move_every_statistic_into_the_filtered_corpus():
+    whole = query("codebase", top_k=30)
+    bound = replace(
+        whole,
+        required_filters=(*whole.required_filters, ("repository", "travel-api")),
+        caller_filters=(("path_prefix", "src/"),),
+    )
+    assert not lexical_scope_is_filtered(whole) and lexical_scope_is_filtered(bound)
+    # A caller's own filter does not change which statistics apply.
+    assert not lexical_scope_is_filtered(replace(whole, caller_filters=(("language", "go"),)))
+    sql, values = build_lexical_statement(bound, "profile", max_terms=7)
+    # No stored statistic is read: they describe the whole source.
+    assert "chunks_lexical_corpus" not in sql and "chunks_lexical_terms" not in sql
+    corpus = sql.split("corpus AS MATERIALIZED (")[1].split("), postings")[0]
+    postings = sql.split("postings AS MATERIALIZED (")[1].split("), weighted")[0]
+    for part in (corpus, postings.split(" WHERE ")[1]):
+        for name in ("initiative_id", "knowledge_source_id", "repository", "embedding_profile"):
+            assert f'd."{name}" = %s' in part
+        assert 'd."lexical_tf" IS NOT NULL' in part
+    # N and the average length count every allowed chunk; the caller's filter only marks which
+    # of them may be returned, so it cannot change a document frequency either.
+    assert "LIKE" not in corpus and "LIKE" not in postings.split(" WHERE ")[1]
+    assert "LIKE %s ESCAPE" in postings.split(" FROM ")[0] and "WHERE p.eligible" in sql
+    assert "count(*)" in sql.split("weighted AS MATERIALIZED (")[1].split("), scored")[0]
+    assert values == (
+        "question",
+        INITIATIVE, "codebase", "travel-api", "profile",
+        "src/%",
+        INITIATIVE, "codebase", "travel-api", "profile",
+        7, 1.2, 1.2, 0.75, 0.75, 30, 30,
+    )  # fmt: skip
+    assert sql.count("%s") == len(values) and "ts_rank" not in sql
 
 
 @pytest.mark.parametrize(

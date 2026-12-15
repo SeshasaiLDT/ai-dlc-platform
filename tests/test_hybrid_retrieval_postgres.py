@@ -14,7 +14,12 @@ skipped, without it.
 import asyncio
 import json
 import logging
+import os
+import subprocess
+import sys
 import time
+from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -43,6 +48,7 @@ from ai_dlc.application.agent_harness.context import create_agent_context
 from ai_dlc.application.gateway.context import AuthenticatedRuntimeSelection
 from ai_dlc.application.knowledge import KnowledgeError, RetrievalRequest
 from ai_dlc.application.knowledge.harness import KnowledgeToolProvider
+from ai_dlc.application.resource_bindings.models import MetadataFilter
 from ai_dlc.domain.identity import Capability, Principal
 
 pytestmark = requires_postgres
@@ -207,6 +213,26 @@ def test_the_deployed_agent_is_composed_for_hybrid_retrieval_with_cohere_models(
     settings = knowledge.hybrid.settings
     assert (settings.candidates_per_leg, settings.rerank_candidates) == (30, 20)
     assert (settings.budget_ms, settings.rerank_timeout_ms) == (8000, 400)
+    # No statement of a hybrid request may outlast its budget, whatever the adapter's default.
+    assert knowledge.search._timeout == 8000 and knowledge.search._lexical_timeout == 3000
+
+
+def test_questions_are_embedded_through_retrieval_s_own_client_when_one_is_built(fused, tmp_path):
+    from ai_dlc.deployment.agents import build_agent_dependencies
+
+    platform = fused.staging.platform
+    retrieval = CohereBedrock()
+    bound = replace(platform, clients=replace(platform.clients, bedrock_retrieval=retrieval))
+    knowledge = build_agent_dependencies(
+        bound, workspace_root=tmp_path, connect=fused.connect
+    ).knowledge
+    fused.reset()
+    request = RetrievalRequest(
+        initiative_id=INITIATIVE, sources=BOTH, query="how long do we keep a reservation"
+    )
+    assert knowledge.retrieve(request, DANA).chunks
+    # One embedding, sent by the retrieval client; the generation client was not asked.
+    assert len(retrieval.embeddings) == 1 and fused.bedrock.embeddings == []
 
 
 def lexical_keys(world, text, sources=BOTH) -> list[str]:
@@ -537,6 +563,213 @@ def test_bm25_statistics_of_one_initiative_do_not_move_another_s_ranking(fused, 
         database.run("DELETE FROM knowledge.chunks WHERE ingestion_id = 'noise'")
 
 
+class RepositoryBound:
+    """The platform's own binding resolution, with the codebase binding restricted to one
+    repository by a mandatory filter. Authorization and everything else stay the real ones."""
+
+    def __init__(self, inner, repository: str):
+        self.inner, self.repository = inner, repository
+
+    def resolve(self, reference, **context):
+        resolved = self.inner.resolve(reference, **context)
+        if reference.logical_resource_id != "codebase":
+            return resolved
+        details = resolved.binding.details
+        bound = replace(
+            details,
+            mandatory_filters=(
+                *details.mandatory_filters,
+                MetadataFilter("repository", self.repository),
+            ),
+        )
+        return SimpleNamespace(binding=SimpleNamespace(details=bound))
+
+
+@pytest.fixture
+def repository_bound(fused):
+    """The fused world, whose codebase source may read the ``travel-api`` repository only."""
+    original = fused.knowledge.bindings
+    fused.knowledge.bindings = RepositoryBound(original, "travel-api")
+    yield fused
+    fused.knowledge.bindings = original
+
+
+def outside_repository(count: int, words: int) -> list[tuple]:
+    """Rows of the same initiative and source that the repository-bound binding excludes.
+
+    They repeat the question's terms, so they change every stored statistic of the source: the
+    chunk count, the average length and the document frequency of each term.
+    """
+    rows = []
+    for number in range(count):
+        text = " ".join(["seat hold expired SeatHoldExpired BKG-4091 confirmation code"] * words)
+        chunk = Chunk(f"fleet-{number}", "codebase", f"fleet/tool_{number}.py", 0, text)
+        values = list(row(chunk, ingestion="fleet"))
+        values[3] = "fleet-tools"  # repository
+        rows.append(tuple(values))
+    return rows
+
+
+def insert(database, rows) -> None:
+    connection = database.connect()
+    try:
+        cursor = connection.cursor()
+        for values in rows:
+            cursor.execute(INSERT, values)
+    finally:
+        connection.close()
+
+
+BOUND_QUESTIONS = ("seat hold expired BKG-4091", "confirmation code", "SeatHoldExpired")
+
+
+def test_chunks_a_repository_filtered_binding_excludes_never_move_its_bm25_scores(
+    repository_bound, database
+):
+    world, search = repository_bound, repository_bound.knowledge.search
+
+    def scores(question):
+        (_, bound) = physical(world, question, ("codebase",))[0]
+        assert ("repository", "travel-api") in bound.required_filters
+        (hits,) = search.lexical([bound])
+        assert hits and all(hit.metadata.repository == "travel-api" for hit in hits)
+        return [(key_of(hit), hit.score) for hit in hits]
+
+    def whole_source(question):
+        original, world.knowledge.bindings = (
+            world.knowledge.bindings,
+            world.knowledge.bindings.inner,
+        )
+        try:
+            (_, query) = physical(world, question, ("codebase",))[0]
+        finally:
+            world.knowledge.bindings = original
+        (hits,) = search.lexical([query])
+        return [
+            (key_of(hit), hit.score) for hit in hits if hit.metadata.repository != "fleet-tools"
+        ]
+
+    def stored():
+        return database.run(
+            "SELECT chunk_count, total_length FROM knowledge.chunks_lexical_corpus "
+            "WHERE initiative_id = %s AND knowledge_source_id = 'codebase'",
+            (INITIATIVE,),
+        )[0]
+
+    def returned(question):
+        chunks = world.retrieve(question, sources=("codebase",), top_k=20)
+        assert all(chunk.metadata.repository == "travel-api" for chunk in chunks)
+        return [(key_of(chunk), chunk.score) for chunk in chunks]
+
+    before = {question: scores(question) for question in BOUND_QUESTIONS}
+    before_returned = {question: returned(question) for question in BOUND_QUESTIONS}
+    unfiltered = {question: whole_source(question) for question in BOUND_QUESTIONS}
+    statistics = stored()
+    # With nothing excluded yet, the filtered corpus is the whole source: computing the
+    # statistics in the statement gives the scores the stored statistics give.
+    for question in BOUND_QUESTIONS:
+        assert [key for key, _ in before[question]] == [key for key, _ in unfiltered[question]]
+        assert [score for _, score in before[question]] == pytest.approx(
+            [score for _, score in unfiltered[question]], rel=1e-9
+        )
+
+    # Many short excluded chunks, then a few very long ones: a different count and a different
+    # average length each time.
+    for count, words in ((40, 1), (5, 60)):
+        insert(database, outside_repository(count, words))
+        try:
+            changed = stored()
+            assert changed[0] == statistics[0] + count and changed[1] > statistics[1]
+            for question in BOUND_QUESTIONS:
+                # Same eligible chunks, same order, same scores to the last bit.
+                assert scores(question) == before[question], (count, words, question)
+                assert returned(question) == before_returned[question]
+                # The test can tell: a binding that allows the whole source does see them move.
+                moved = whole_source(question)
+                assert [score for _, score in moved] != [score for _, score in unfiltered[question]]
+        finally:
+            database.run("DELETE FROM knowledge.chunks WHERE ingestion_id = 'fleet'")
+    assert stored() == statistics
+
+    # The statistics of the whole source were never read for the bound binding.
+    world.reset()
+    world.retrieve(BOUND_QUESTIONS[0], sources=("codebase",))
+    lexical = [sql for sql in world.statements if "lexical_terms" in sql]
+    assert len(lexical) == 1 and "chunks_lexical_" not in lexical[0]
+    assert lexical[0].count('d."repository" = %s') == 2  # the corpus and the candidates
+    assert world.traces.last.degraded == []
+
+
+def test_a_caller_filter_narrows_a_bound_binding_s_results_but_not_its_statistics(
+    repository_bound,
+):
+    world, search = repository_bound, repository_bound.knowledge.search
+    (_, bound) = physical(world, "src payments booking confirmation", ("codebase",))[0]
+    (everything,) = search.lexical([bound])
+    narrowed = replace(bound, caller_filters=(("path_prefix", "src/booking/"),))
+    (some,) = search.lexical([narrowed])
+    assert 0 < len(some) < len(everything)
+    assert all(hit.metadata.path.startswith("src/booking/") for hit in some)
+    full = {key_of(hit): hit.score for hit in everything}
+    assert {key_of(hit): hit.score for hit in some} == {
+        key: score for key, score in full.items() if BY_KEY[key].path.startswith("src/booking/")
+    }
+
+
+def test_a_bound_scope_that_cannot_be_scored_in_time_loses_only_its_lexical_candidates(
+    repository_bound,
+):
+    """The database cancels the filtered statement at its timeout (a real ``57014``)."""
+    world = repository_bound
+    search = world.knowledge.search
+    connect, timeout = search._connect, search._lexical_timeout
+
+    def slow(secret):
+        connection = connect(secret)
+        cursor_of = connection.cursor
+
+        class Slow:
+            def cursor(self):
+                cursor = cursor_of()
+                execute = cursor.execute
+
+                def delayed(sql, parameters=()):
+                    if "postings AS MATERIALIZED" in sql:  # only the filtered statement
+                        return execute("SELECT pg_sleep(5)")
+                    return execute(sql, parameters)
+
+                cursor.execute = delayed
+                return cursor
+
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+        return Slow()
+
+    search._connect, search._lexical_timeout = slow, 150
+    try:
+        world.reset()
+        started = time.monotonic()
+        chunks = world.retrieve("which background task frees unpaid places BKG-4091", top_k=10)
+        elapsed = time.monotonic() - started
+    finally:
+        search._connect, search._lexical_timeout = connect, timeout
+    trace = world.traces.last
+    assert trace.degraded == ["lexical_scope_timeout"] and trace.outcome == "degraded"
+    assert elapsed < 3
+    sources = {chunk.knowledge_source_id for chunk in chunks}
+    assert sources == {"architecture", "codebase"}  # semantic still answers for both sources
+    # The other source keeps its lexical candidates: the error code is found by BM25 alone.
+    assert "error-catalogue" in [key_of(chunk) for chunk in chunks]
+    assert trace.candidates["lexical"] >= 1
+    # No statement read the whole source's statistics for the bound scope afterwards.
+    assert not [
+        sql
+        for sql in world.statements
+        if "chunks_lexical_terms" in sql and '"repository" = %s' in sql
+    ]
+
+
 @pytest.mark.parametrize("leg", ["semantic", "lexical"])
 def test_a_row_outside_the_required_filters_voids_the_request_before_the_reranker(
     reranked, database, leg
@@ -546,8 +779,8 @@ def test_a_row_outside_the_required_filters_voids_the_request_before_the_reranke
     original = getattr(search, leg)
     foreign = stored(database, BY_KEY["other-doc"])
 
-    def leaking(queries):
-        found = original(queries)
+    def leaking(queries, **options):
+        found = original(queries, **options)
         hit = found[0][0].model_copy(
             update={"metadata": found[0][0].metadata.model_copy(update={"initiative_id": OTHER})}
         )
@@ -615,8 +848,8 @@ def test_without_the_lexical_structures_the_semantic_candidates_are_returned(
     search = world.knowledge.search
     original = search.lexical
 
-    def missing(queries):
-        return original([_renamed(query) for query in queries])
+    def missing(queries, **options):
+        return original([_renamed(query) for query in queries], **options)
 
     search.lexical = missing
     try:
@@ -968,6 +1201,112 @@ def test_the_reader_role_ranks_with_the_statistics_and_can_change_nothing(databa
     ):
         with pytest.raises(pg8000.dbapi.DatabaseError):
             database.run(statement, user="aidlc_reader")
+
+
+BACKFILL = """
+source "$SCRIPT"
+number() { "$PYTHON" "$HELPER" "$1"; }
+sleep() {
+  echo "$1" >> "$WAITS"
+  if [ -n "${GO:-}" ]; then while [ ! -e "$GO" ]; do command sleep 0.05; done; fi
+}
+lexical_backfill number
+echo "CREDENTIALS WOULD BE ROTATED NOW"
+"""
+HELPER = """
+import sys
+from support.postgres import Database
+database = Database()
+database.name = sys.argv[1]
+print(database.run(sys.argv[2])[0][0])
+"""
+
+
+def backfill_process(scratch, tmp_path, **environment):
+    """The deploy script's own backfill loop, with SQL sent to the scratch database."""
+    helper = tmp_path / "number.py"
+    helper.write_text(HELPER)
+    wrapper = tmp_path / "number.sh"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "{scratch.name}" "$1"\n')
+    wrapper.chmod(0o700)
+    return subprocess.Popen(
+        ["bash", "-c", BACKFILL.replace('"$PYTHON" "$HELPER"', f'"{wrapper}"')],
+        env={
+            **os.environ,
+            "SCRIPT": str(ROOT / "scripts/deploy/platform.sh"),
+            "WAITS": str(tmp_path / "waits"),
+            "PYTHONPATH": os.pathsep.join([str(ROOT / "src"), str(ROOT / "tests")]),
+            **environment,
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def holding(scratch, where="TRUE"):
+    """A transaction that keeps pending chunks locked, as an ingestion replacing them would."""
+    connection = scratch.connect()
+    connection.autocommit = False
+    cursor = connection.cursor()
+    cursor.execute(f"SELECT chunk_id FROM knowledge.chunks WHERE {where} FOR UPDATE")
+    return connection, len(cursor.fetchall())
+
+
+PENDING = "SELECT count(*) FROM knowledge.chunks WHERE lexical_tf IS NULL"
+
+
+def test_a_backfill_whose_pending_rows_stay_locked_fails_before_any_credential_changes(
+    scratch, tmp_path
+):
+    scratch.apply("knowledge.sql")
+    load(scratch)
+    scratch.apply("knowledge-lexical.sql")
+    holder, locked = holding(scratch)
+    try:
+        assert locked == len(CORPUS) == scratch.run(PENDING)[0][0]
+        # The condition itself: a batch that changes nothing while every row is still pending.
+        assert scratch.run("SELECT knowledge.lexical_backfill(500)") == [[0]]
+        process = backfill_process(scratch, tmp_path, AIDLC_BACKFILL_ATTEMPTS="3")
+        out, err = process.communicate(timeout=120)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert process.returncode == 1
+    assert f"incomplete: {locked} chunks are still pending" in err
+    assert "No credential was changed" in err and "Run this command again" in err
+    assert "CREDENTIALS WOULD BE ROTATED NOW" not in out and "complete" not in out
+    # Bounded, growing waits between the three attempts; none after the last.
+    assert (tmp_path / "waits").read_text().split() == ["2", "4"]
+    assert scratch.run(PENDING) == [[locked]]
+
+
+def test_a_backfill_waits_for_locked_rows_and_completes_when_they_are_released(scratch, tmp_path):
+    scratch.apply("knowledge.sql")
+    load(scratch)
+    scratch.apply("knowledge-lexical.sql")
+    holder, locked = holding(scratch, "knowledge_source_id = 'codebase'")
+    waits, go = tmp_path / "waits", tmp_path / "go"
+    process = backfill_process(scratch, tmp_path, GO=str(go))
+    try:
+        # The free rows are backfilled; then a batch changes nothing and the loop backs off.
+        deadline = time.monotonic() + 60
+        while not waits.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert waits.exists() and process.poll() is None
+        assert scratch.run(PENDING) == [[locked]] and 0 < locked < len(CORPUS)
+    finally:
+        holder.commit()  # the other transaction finishes
+        holder.close()
+        go.touch()
+    out, err = process.communicate(timeout=120)
+    assert process.returncode == 0, err
+    assert f"{locked} chunks pending but locked by another transaction; retrying in 2s" in err
+    assert f"Lexical backfill complete: {len(CORPUS)} chunks updated, 0 pending." in out
+    assert out.strip().endswith("CREDENTIALS WOULD BE ROTATED NOW")
+    assert scratch.run(PENDING) == [[0]]
+    counted = scratch.run("SELECT sum(chunk_count) FROM knowledge.chunks_lexical_corpus")
+    assert counted == [[len(CORPUS)]]
 
 
 def test_the_documented_rollback_removes_every_lexical_object_and_keeps_the_chunks(scratch):

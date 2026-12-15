@@ -221,6 +221,13 @@ CREATE OR REPLACE TRIGGER chunks_lexical_truncated
 CREATE INDEX IF NOT EXISTS chunks_lexical
     ON knowledge.chunks USING gin (knowledge.lexical_keys(lexical_tf))
 --;
+-- A binding restricted to one repository scores with statistics of that repository's chunks
+-- only, computed when it is queried. This lets their count and total length be read from the
+-- index alone. Like the index above it is created empty on an existing table.
+CREATE INDEX IF NOT EXISTS chunks_lexical_scope
+    ON knowledge.chunks (initiative_id, knowledge_source_id, embedding_profile, repository)
+    INCLUDE (lexical_length) WHERE lexical_tf IS NOT NULL
+--;
 -- The rows the backfill has still to visit. Empty once it has finished.
 CREATE INDEX IF NOT EXISTS chunks_lexical_pending
     ON knowledge.chunks (chunk_id) WHERE lexical_tf IS NULL

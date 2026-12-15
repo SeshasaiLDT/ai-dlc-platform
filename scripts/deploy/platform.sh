@@ -146,6 +146,41 @@ cmd_builds() {
 # Runs SQL through the RDS Data API, authenticated by the master secret's ARN: no network path
 # into the VPC and no credential on this machine. The reader's password is generated here,
 # set on the role, written to Secrets Manager, and never echoed.
+# Brings the chunks stored before lexical search existed into its corpus, 500 per statement,
+# and returns only when none is left. $1 names a function that runs one SQL statement and
+# prints the integer it returns.
+#
+# knowledge.lexical_backfill skips rows another transaction has locked, so a batch that changes
+# nothing does not mean nothing is left: an ingestion replacing those rows produces the same 0.
+# Only the count of pending rows ends the loop. While rows remain and a batch changes none of
+# them, the wait doubles from AIDLC_BACKFILL_WAIT_SECONDS (2) up to a minute; after
+# AIDLC_BACKFILL_ATTEMPTS (6) such batches in a row the command fails, about a minute in all.
+lexical_backfill() {
+  local number="$1" changed pending total=0 batches=0 idle=0
+  local attempts="${AIDLC_BACKFILL_ATTEMPTS:-6}" first="${AIDLC_BACKFILL_WAIT_SECONDS:-2}" delay
+  delay="$first"
+  while :; do
+    changed="$("$number" 'SELECT knowledge.lexical_backfill(500)')"
+    case "$changed" in ''|*[!0-9]*) die "the lexical backfill returned no count; no credential was changed. Run this command again." ;; esac
+    if [ "$changed" -gt 0 ]; then
+      total=$((total + changed)); batches=$((batches + 1)); idle=0; delay="$first"
+      [ "$batches" -lt 20000 ] || die "the lexical backfill did not finish after $total chunks; no credential was changed. Run this command again."
+      continue
+    fi
+    pending="$("$number" 'SELECT count(*) FROM knowledge.chunks WHERE lexical_tf IS NULL')"
+    case "$pending" in ''|*[!0-9]*) die "the pending lexical count could not be read; no credential was changed. Run this command again." ;; esac
+    if [ "$pending" -eq 0 ]; then
+      echo "Lexical backfill complete: $total chunks updated, 0 pending."
+      return 0
+    fi
+    idle=$((idle + 1))
+    [ "$idle" -lt "$attempts" ] || die "the lexical backfill is incomplete: $pending chunks are still pending, locked by another transaction (an ingestion in progress?), after $total were updated. No credential was changed. Run this command again when that transaction has finished."
+    echo "Lexical backfill: $pending chunks pending but locked by another transaction; retrying in ${delay}s ($idle of $attempts)." >&2
+    sleep "$delay"
+    delay=$((delay * 2)); [ "$delay" -le 60 ] || delay=60
+  done
+}
+
 cmd_database() {
   context
   local info cluster master database
@@ -167,18 +202,11 @@ PY
   done
   echo "Schema applied."
 
-  # Chunks stored before lexical search existed join its corpus here, a bounded batch per
-  # statement. On a store that is already complete the first call returns 0.
-  local changed total=0 batch=0
+  # Every existing chunk joins the lexical corpus before any credential below is changed. If
+  # the backfill cannot finish, the command stops here and nothing has been rotated.
   number() { aws rds-data execute-statement --resource-arn "$cluster" --secret-arn "$master" \
     --database "$database" --sql "$1" --query 'records[0][0].longValue' --output text; }
-  while :; do
-    changed="$(number 'SELECT knowledge.lexical_backfill(500)')"
-    [ "$changed" -gt 0 ] 2>/dev/null || break
-    total=$((total + changed)); batch=$((batch + 1))
-    [ "$batch" -lt 20000 ] || die "the lexical backfill did not finish; run this command again"
-  done
-  echo "Lexical backfill: $total chunks updated, $(number 'SELECT count(*) FROM knowledge.chunks WHERE lexical_tf IS NULL') still pending."
+  lexical_backfill number
 
   local host password
   host="$(aws rds describe-db-clusters --db-cluster-identifier "$cluster" \
@@ -252,6 +280,9 @@ cmd_smoke() {
   [ "$failures" -eq 0 ] || die "$failures smoke check(s) failed"
   echo "Smoke checks passed for build $(tf output -raw build_id)."
 }
+
+# Sourced rather than run (the tests do this to call one function): define and stop.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 command="${1:-}"; shift || true
 case "$command" in

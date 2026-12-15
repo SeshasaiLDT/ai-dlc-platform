@@ -23,10 +23,12 @@ within one runtime session, not shared across sessions.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import tempfile
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 
 from ai_dlc.adapters.capability_agents.dynamodb import DynamoDbCheckRecordStore
@@ -108,7 +110,7 @@ def build_agent_dependencies(
     model_provider=None,
     vector_search=None,
     workspace_root: Path | None = None,
-    connect=pg8000_connect,
+    connect=None,
 ) -> CapabilityHostDependencies:
     config, clients = platform.config, platform.clients
     profiles = RoleProfiles.defaults()
@@ -122,17 +124,25 @@ def build_agent_dependencies(
     )
 
     settings = config.retrieval_settings
+    hybrid_mode = config.retrieval_mode == "hybrid"
     if vector_search is None and config.embedding_model_id and clients.secretsmanager is not None:
+        # In hybrid mode nothing the database does for a request may outlast its budget: not
+        # the wait for a connection or a reply, and not a statement.
+        budget = settings.budget_ms if hybrid_mode else SEMANTIC_STATEMENT_TIMEOUT_MS
+        bound_ms = min(SEMANTIC_STATEMENT_TIMEOUT_MS, budget)
         vector_search = PgVectorSearch(
             # The only secret type an agent runtime can resolve.
             platform.secrets(ResourceType.KNOWLEDGE),
             query_embedder(
-                clients.bedrock_runtime,
+                # Retrieval's own client when one was built: short timeouts, one retry. The
+                # generation client waits minutes for a model and must not be used to embed.
+                clients.bedrock_retrieval or clients.bedrock_runtime,
                 model_id=config.embedding_model_id,
                 dimensions=config.embedding_dimensions,
                 profile=config.embedding_profile,
             ),
-            connect,
+            connect or partial(pg8000_connect, timeout=math.ceil(bound_ms / 1000)),
+            statement_timeout_ms=bound_ms,
             lexical_timeout_ms=settings.lexical_timeout_ms,
             lexical_max_terms=settings.lexical_max_terms,
         )
@@ -153,7 +163,7 @@ def build_agent_dependencies(
     knowledge = None
     if vector_search is not None:
         hybrid = None
-        if config.retrieval_mode == "hybrid":
+        if hybrid_mode:
             reranker = None
             if config.rerank_model_arn is not None:
                 if clients.bedrock_agent_runtime is None:
@@ -239,6 +249,35 @@ def boto_clients(region: str, *names: str) -> dict:
     return {name: boto3.client(name, config=settings) for name in names}
 
 
+#: Statement and socket bound of the semantic-only path, unchanged by hybrid retrieval.
+SEMANTIC_STATEMENT_TIMEOUT_MS = 10_000
+#: Attempts of one query embedding: the call and a single retry.
+EMBEDDING_ATTEMPTS = 2
+
+
+def retrieval_client(region: str, timeout_ms: int):
+    """The Bedrock Runtime client retrieval embeds questions with.
+
+    Separate from the generation client, whose 120-second read timeout and three attempts suit a
+    model that streams an answer and would let one stalled embedding hold a worker for minutes.
+    Here one attempt waits at most ``timeout_ms`` for a reply and there is one retry, so a call
+    ends within about twice that plus connection time, whatever the caller's deadline was.
+    """
+    import boto3
+    from botocore.config import Config
+
+    seconds = max(timeout_ms / 1000.0, 0.1)
+    return boto3.client(
+        "bedrock-runtime",
+        config=Config(
+            region_name=region,
+            connect_timeout=min(seconds, 2.0),
+            read_timeout=seconds,
+            retries={"total_max_attempts": EMBEDDING_ATTEMPTS, "mode": "standard"},
+        ),
+    )
+
+
 def rerank_client(region: str, timeout_ms: int):
     """The Bedrock Rerank client: one attempt, bounded by the configured rerank timeout.
 
@@ -269,6 +308,11 @@ def dependencies(environ: Mapping[str, str] | None = None) -> CapabilityHostDepe
         s3=made["s3"],
         secretsmanager=made["secretsmanager"],
         bedrock_runtime=made["bedrock-runtime"],
+        bedrock_retrieval=(
+            retrieval_client(config.region, config.retrieval_settings.embedding_timeout_ms)
+            if config.embedding_model_id
+            else None
+        ),
         bedrock_agent_runtime=(
             rerank_client(config.region, config.retrieval_settings.rerank_timeout_ms)
             if config.rerank_model_arn is not None

@@ -259,6 +259,14 @@ def test_the_database_command_applies_the_lexical_schema_after_the_base_schema_a
     assert re.search(
         r"for schema in knowledge\.sql( [\w.-]+)* knowledge-lexical\.sql; do", database
     )
-    applied, backfill = database.index("Schema applied."), database.index("lexical_backfill(500)")
+    # The backfill must finish before any credential is set: a failure exits first.
+    applied, backfill = database.index("Schema applied."), database.index("lexical_backfill number")
     assert applied < backfill < database.index("ALTER ROLE ")
-    assert "lexical_tf IS NULL" in database  # reports what is still pending
+    loop = script.split("\nlexical_backfill() {")[1].split("\n}\n")[0]
+    assert "lexical_backfill(500)" in loop
+    # A batch that changes nothing ends the loop only when no row is pending.
+    zero = loop.index('if [ "$changed" -gt 0 ]')
+    pending = loop.index("WHERE lexical_tf IS NULL")
+    assert zero < pending < loop.index('if [ "$pending" -eq 0 ]') < loop.index("return 0")
+    assert loop.count("return 0") == 1 and "break" not in loop
+    assert loop.count("die ") == 4 and 'sleep "$delay"' in loop and "-le 60" in loop

@@ -14,10 +14,15 @@ Expected table (one per binding ``namespace.table``; see ``infrastructure/terraf
 ``content text``, ``embedding vector(n)``, and one column per ``ChunkMetadata`` field.
 
 Hybrid retrieval adds a second, lexical statement over the same relation
-(``build_lexical_statement``): Okapi BM25 computed in SQL from the columns, index and
-per-scope statistics that ``infrastructure/database/knowledge-lexical.sql`` maintains. It
-carries exactly the same filters as the vector statement, and its statistics are read for the
-same initiative and source, so neither candidates nor ranking cross an initiative.
+(``build_lexical_statement``): Okapi BM25 computed in SQL from the columns and indexes that
+``infrastructure/database/knowledge-lexical.sql`` maintains. It carries exactly the same filters
+as the vector statement, and its corpus statistics (chunk count, average length, document
+frequency) are those of the chunks the binding's mandatory filters allow and of no others: read
+from the stored per-source statistics when the binding allows the whole source, computed inside
+the statement when it allows less. Neither candidates nor ranking cross the authorized corpus.
+
+In a hybrid request both legs receive the request's ``Deadline``: no model call, connection or
+statement is started after it, and a statement's timeout never exceeds the time left.
 
 The driver and the embedding model are injected. ``pg8000_connect`` and ``query_embedder`` are
 the deployed defaults. ``tests/test_pgvector_adapter.py`` checks the statements against a
@@ -31,6 +36,7 @@ from collections.abc import Callable, Sequence
 from re import fullmatch
 from typing import Protocol
 
+from ai_dlc.application.knowledge.hybrid import LEXICAL_SCOPE_TIMEOUT, Deadline, ScopeDegraded
 from ai_dlc.application.knowledge.models import ChunkMetadata, Hit
 from ai_dlc.application.knowledge.service import PhysicalQuery
 from ai_dlc.application.resource_bindings.models import ResourceType
@@ -109,6 +115,19 @@ BM25_K1, BM25_B = 1.2, 0.75
 _TIE_ORDER = ("document_id", "repository", "path", "revision", "chunk_index", "ingestion_id")
 
 
+#: The scope the stored statistics describe. Any other mandatory filter narrows it.
+_STATISTICS_SCOPE = frozenset({"initiative_id", "knowledge_source_id"})
+_BM25_TERM = (
+    "{idf} * {tf} * (%s::float8 + 1) / ({tf} + %s::float8 * (1 - %s::float8"
+    " + %s::float8 * {length} / GREATEST(c.average_length, 1)))"
+)
+
+
+def lexical_scope_is_filtered(query: PhysicalQuery) -> bool:
+    """True when the binding allows less than the whole source the statistics are stored for."""
+    return any(name not in _STATISTICS_SCOPE for name, _ in query.required_filters)
+
+
 def build_lexical_statement(
     query: PhysicalQuery, profile: str, *, max_terms: int = 32
 ) -> tuple[str, tuple[object, ...]]:
@@ -117,27 +136,36 @@ def build_lexical_statement(
     ``score = sum over question terms of
     idf(t) * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))``
     with ``idf(t) = ln(1 + (N - df + 0.5) / (df + 0.5))``, the non-negative form. ``tf`` and
-    ``dl`` come from the chunk; ``N``, ``avgdl`` and ``df`` come from the statistics rows of
-    this initiative, source and profile and from nowhere else. A term counts once however often
-    the question repeats it.
+    ``dl`` come from the chunk. ``N``, ``avgdl`` and ``df`` describe the *authorized corpus*:
+    the chunks that match every required filter and the embedding profile.
 
-    Only chunks that contain at least one question term are read, through the GIN index, and
-    only inside the same filters the vector statement applies. The question's terms are capped
-    at ``max_terms``, rarest first, so a long question cannot widen the scan without limit.
-    The question is tokenized in the database by the function that tokenized the chunks.
+    * The binding allows the whole source: they are read from the statistics rows of this
+      initiative, source and profile, and only chunks that contain a question term are read,
+      through the GIN index.
+    * The binding has further mandatory filters (a repository, a source class): the stored rows
+      describe more than the caller may read, so all three are computed in the statement from
+      the filtered chunks themselves. Stored statistics are not read at all.
+
+    Caller filters narrow which chunks are returned, never the statistics. The question's terms
+    are capped at ``max_terms``, rarest in the authorized corpus first. A term counts once
+    however often the question repeats it. The question is tokenized in the database by the
+    function that tokenized the chunks.
     """
-    relation = _qualified(query, query.table)
-    corpus = _qualified(query, f"{query.table}_lexical_corpus")
-    statistics = _qualified(query, f"{query.table}_lexical_terms")
-    tokenize, keys = _qualified(query, "lexical_terms"), _qualified(query, "lexical_keys")
     required = dict(query.required_filters)
     scope = (required.get("initiative_id"), required.get("knowledge_source_id"), profile)
     if not all(isinstance(item, str) and item for item in scope):
         raise ValueError("an initiative and a source filter are required in every topology")
+    if lexical_scope_is_filtered(query):
+        return _scoped_lexical_statement(query, profile, max_terms)
+    relation = _qualified(query, query.table)
+    corpus = _qualified(query, f"{query.table}_lexical_corpus")
+    statistics = _qualified(query, f"{query.table}_lexical_terms")
+    tokenize, keys = _qualified(query, "lexical_terms"), _qualified(query, "lexical_keys")
     where, values = _filters(query, profile, alias="d.")
     columns = ", ".join(f"d.{_quoted(name)}" for name in _COLUMNS)
     order = ", ".join(f"d.{_quoted(name)}" for name in _TIE_ORDER)
     in_scope = '"initiative_id" = %s AND "knowledge_source_id" = %s AND "embedding_profile" = %s'
+    term = _BM25_TERM.format(idf="w.idf", tf="f.tf", length='d."lexical_length"')
     sql = (
         "WITH corpus AS MATERIALIZED ("
         ' SELECT "chunk_count"::float8 AS n,'
@@ -152,8 +180,7 @@ def build_lexical_statement(
         " ORDER BY 2 DESC, 1 LIMIT %s"
         ') SELECT d."content", scored.score, ' + columns + f" FROM {relation} AS d"
         " CROSS JOIN corpus AS c CROSS JOIN LATERAL ("
-        " SELECT sum(w.idf * f.tf * (%s::float8 + 1) / (f.tf + %s::float8 * (1 - %s::float8"
-        ' + %s::float8 * d."lexical_length" / GREATEST(c.average_length, 1)))) AS score'
+        f" SELECT sum({term}) AS score"
         " FROM weighted AS w"
         ' CROSS JOIN LATERAL (SELECT (d."lexical_tf" ->> w."term")::float8 AS tf) AS f'
         " WHERE f.tf IS NOT NULL) AS scored"
@@ -168,6 +195,80 @@ def build_lexical_statement(
         *values, int(query.top_k),
     )  # fmt: skip
     return sql, parameters
+
+
+def _scoped_lexical_statement(
+    query: PhysicalQuery, profile: str, max_terms: int
+) -> tuple[str, tuple[object, ...]]:
+    """BM25 whose every statistic is computed from the chunks the required filters allow.
+
+    ``corpus`` counts those chunks and averages their length. ``postings`` holds one row per
+    allowed chunk and question term it contains, found through the GIN index; the number of
+    rows for a term is its document frequency in the authorized corpus, whatever the caller's
+    own filters are. Scores are summed from the same rows for the chunks the caller's filters
+    keep. Nothing outside the required filters is read, so nothing outside them can move a
+    score. The cost grows with the authorized corpus, and the statement timeout bounds it.
+    """
+    relation = _qualified(query, query.table)
+    tokenize, keys = _qualified(query, "lexical_terms"), _qualified(query, "lexical_keys")
+    allowed = [f"d.{_quoted(name)} = %s" for name, _ in query.required_filters]
+    allowed.append('d."embedding_profile" = %s')
+    allowed_values = [*(value for _, value in query.required_filters), profile]
+    wanted, wanted_values = [], []
+    for name, value in query.caller_filters:
+        if name in _PREFIX_FILTERS:
+            wanted.append(f"d.{_quoted(_PREFIX_FILTERS[name])} LIKE %s ESCAPE '\\'")
+            wanted_values.append(_like_prefix(value))
+        else:
+            wanted.append(f"d.{_quoted(name)} = %s")
+            wanted_values.append(value)
+    in_corpus = " AND ".join(allowed) + ' AND d."lexical_tf" IS NOT NULL'
+    eligible = " AND ".join(wanted) if wanted else "TRUE"
+    columns = ", ".join(f"d.{_quoted(name)}" for name in _COLUMNS)
+    order = ", ".join(f"d.{_quoted(name)}" for name in _TIE_ORDER)
+    term = _BM25_TERM.format(idf="w.idf", tf="p.tf", length="p.length")
+    sql = (
+        "WITH question AS MATERIALIZED ("
+        " SELECT coalesce(array_agg(DISTINCT term), '{}'::text[]) AS terms"
+        f" FROM unnest({tokenize}(%s)) AS term"
+        "), corpus AS MATERIALIZED ("
+        " SELECT count(*)::float8 AS n,"
+        ' sum(d."lexical_length")::float8 / count(*) AS average_length'
+        f" FROM {relation} AS d WHERE {in_corpus} HAVING count(*) > 0"
+        "), postings AS MATERIALIZED ("
+        ' SELECT d."chunk_id", d."lexical_length"::float8 AS length,'
+        f' ({eligible}) AS eligible, term, (d."lexical_tf" ->> term)::float8 AS tf'
+        f" FROM {relation} AS d CROSS JOIN question AS q CROSS JOIN LATERAL unnest(q.terms) AS term"
+        f' WHERE {in_corpus} AND {keys}(d."lexical_tf") && q.terms'
+        ' AND jsonb_exists(d."lexical_tf", term)'
+        "), weighted AS MATERIALIZED ("
+        " SELECT p.term, ln(1 + (GREATEST(c.n - count(*), 0) + 0.5) / (count(*) + 0.5)) AS idf"
+        " FROM postings AS p CROSS JOIN corpus AS c GROUP BY p.term, c.n"
+        " ORDER BY 2 DESC, 1 LIMIT %s"
+        "), scored AS ("
+        f' SELECT p."chunk_id", sum({term}) AS score'
+        " FROM postings AS p JOIN weighted AS w ON w.term = p.term CROSS JOIN corpus AS c"
+        ' WHERE p.eligible GROUP BY p."chunk_id"'
+        "), top_scored AS ("
+        # Every chunk that could be among the first top_k, ties at the boundary included, so
+        # the tie order below is applied to few rows and decided by their own columns.
+        ' SELECT "chunk_id", score FROM ('
+        '  SELECT "chunk_id", score, rank() OVER (ORDER BY score DESC) AS place FROM scored'
+        " ) AS placed WHERE place <= %s"
+        ') SELECT d."content", l.score, ' + columns + f" FROM top_scored AS l JOIN {relation} AS d"
+        ' ON d."chunk_id" = l."chunk_id"'
+        f" ORDER BY l.score DESC, {order} LIMIT %s"
+    )
+    parameters = (
+        query.query, *allowed_values, *wanted_values, *allowed_values, int(max_terms),
+        BM25_K1, BM25_K1, BM25_B, BM25_B, int(query.top_k), int(query.top_k),
+    )  # fmt: skip
+    return sql, parameters
+
+
+def _sqlstate(error: BaseException) -> str | None:
+    detail = error.args[0] if error.args and isinstance(error.args[0], dict) else {}
+    return detail.get("C")
 
 
 class PgVectorSearch:
@@ -197,28 +298,52 @@ class PgVectorSearch:
     def search(self, query: PhysicalQuery) -> list[Hit]:
         return self.semantic([query])[0]
 
-    def semantic(self, queries: Sequence[PhysicalQuery]) -> list[list[Hit]]:
-        """Cosine search for one question over several authorized scopes: one embedding."""
+    def semantic(
+        self, queries: Sequence[PhysicalQuery], *, deadline: Deadline | None = None
+    ) -> list[list[Hit]]:
+        """Cosine search for one question over several authorized scopes: one embedding.
+
+        With a deadline, the embedding call and each source's query are started only while time
+        is left; ``StageExpired`` otherwise.
+        """
         if len({query.query for query in queries}) != 1:
             raise ValueError("one question per request")
         for query in queries:
             self._initiative(query)
+        if deadline is not None:
+            deadline.check()
         vector = self._embedder.embed(queries[0].query)
         return [
-            self._hits(query, *build_statement(query, vector, self._embedder.profile))
-            for query in queries
-        ]
-
-    def lexical(self, queries: Sequence[PhysicalQuery]) -> list[list[Hit]]:
-        """BM25 search for one question over several authorized scopes. No model call."""
-        return [
             self._hits(
-                query,
-                *build_lexical_statement(query, self._embedder.profile, max_terms=self._max_terms),
-                lexical=True,
+                query, *build_statement(query, vector, self._embedder.profile), deadline=deadline
             )
             for query in queries
         ]
+
+    def lexical(
+        self, queries: Sequence[PhysicalQuery], *, deadline: Deadline | None = None
+    ) -> list[list[Hit] | ScopeDegraded]:
+        """BM25 search for one question over several authorized scopes. No model call.
+
+        A source whose binding narrows the corpus is scored with statistics computed from that
+        corpus inside the statement. If that does not finish within the statement timeout the
+        source is reported as ``ScopeDegraded`` and gets no lexical candidates; statistics of a
+        wider corpus are never used in their place.
+        """
+        found: list[list[Hit] | ScopeDegraded] = []
+        for query in queries:
+            statement = build_lexical_statement(
+                query, self._embedder.profile, max_terms=self._max_terms
+            )
+            try:
+                found.append(self._hits(query, *statement, lexical=True, deadline=deadline))
+            except Exception as error:
+                # 57014 query_canceled: the statement timeout.
+                if lexical_scope_is_filtered(query) and _sqlstate(error) == "57014":
+                    found.append(ScopeDegraded(LEXICAL_SCOPE_TIMEOUT))
+                    continue
+                raise
+        return found
 
     @staticmethod
     def _initiative(query: PhysicalQuery) -> str:
@@ -228,12 +353,23 @@ class PgVectorSearch:
         return initiative
 
     def _hits(
-        self, query: PhysicalQuery, sql: str, parameters: tuple, *, lexical: bool = False
+        self,
+        query: PhysicalQuery,
+        sql: str,
+        parameters: tuple,
+        *,
+        lexical: bool = False,
+        deadline: Deadline | None = None,
     ) -> list[Hit]:
+        options: dict[str, object] = {}
+        if lexical:
+            options["lexical"] = True
+        if deadline is not None:
+            deadline.check()  # no secret read and no connection for a request that has gone
+            options["deadline"] = deadline
+
         def use(secret: ConnectionSecret) -> list[tuple]:
-            if lexical:
-                return self._run(secret, sql, parameters, lexical=True)
-            return self._run(secret, sql, parameters)
+            return self._run(secret, sql, parameters, **options)
 
         rows = self._secrets.with_rotation(
             ResourceType.KNOWLEDGE,
@@ -249,7 +385,13 @@ class PgVectorSearch:
         ]
 
     def _run(
-        self, secret: ConnectionSecret, sql: str, parameters: tuple, *, lexical: bool = False
+        self,
+        secret: ConnectionSecret,
+        sql: str,
+        parameters: tuple,
+        *,
+        lexical: bool = False,
+        deadline: Deadline | None = None,
     ) -> list[tuple]:
         connection = self._connect(secret)
         try:
@@ -258,6 +400,10 @@ class PgVectorSearch:
             # rows pass the filters instead of returning a short page.
             cursor.execute("SET TRANSACTION READ ONLY")
             timeout = self._lexical_timeout if lexical else self._timeout
+            if deadline is not None:
+                # Connecting took time: the statement gets what is left, and nothing if none is.
+                deadline.check()
+                timeout = max(1, min(timeout, int(deadline.remaining() * 1000)))
             cursor.execute(f"SET LOCAL statement_timeout = {timeout}")
             if self._iterative and not lexical:
                 cursor.execute("SET LOCAL hnsw.iterative_scan = strict_order")
@@ -269,8 +415,11 @@ class PgVectorSearch:
             connection.close()
 
 
-def pg8000_connect(secret: ConnectionSecret):
-    """TLS-only connection with the optional ``pg8000`` driver (the ``aws`` extra)."""
+def pg8000_connect(secret: ConnectionSecret, *, timeout: float = 10):
+    """TLS-only connection with the optional ``pg8000`` driver (the ``aws`` extra).
+
+    ``timeout`` bounds connecting and every later wait for the server, in seconds.
+    """
     import ssl
 
     import pg8000.dbapi
@@ -283,7 +432,7 @@ def pg8000_connect(secret: ConnectionSecret):
             port=int(secret.reveal("port")) if secret.has("port") else 5432,
             database=secret.reveal("dbname"),
             ssl_context=ssl.create_default_context(),
-            timeout=10,
+            timeout=timeout,
         )
     except pg8000.dbapi.DatabaseError as error:
         detail = error.args[0] if error.args and isinstance(error.args[0], dict) else {}

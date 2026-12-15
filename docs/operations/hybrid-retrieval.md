@@ -41,8 +41,10 @@ Choices worth knowing:
 
 - **`idf` is the non-negative form** (as in Lucene), so a very common term never subtracts from a score.
 - **A term counts once per question**, however often the question repeats it.
-- **Statistics are per initiative and source.** A chunk another initiative stores changes neither `N` nor any `df` used for this one. The test `test_bm25_statistics_of_one_initiative_do_not_move_another_s_ranking` adds forty matching chunks to another initiative and shows identical scores.
-- **Caller filters narrow candidates, not statistics.** A `path_prefix` filter still ranks with the whole source's `N` and `df`.
+- **Statistics describe the authorized corpus and nothing wider.** The stored statistics are per initiative, source and embedding profile. A chunk another initiative stores changes neither `N` nor any `df` used for this one. The test `test_bm25_statistics_of_one_initiative_do_not_move_another_s_ranking` adds forty matching chunks to another initiative and shows identical scores.
+- **A binding's mandatory filters narrow the statistics too.** If a binding restricts a source further, for example to one repository, the stored statistics describe more than the caller may read. `N`, `avgdl` and every `df` are then computed inside the statement, from exactly the chunks that match all mandatory filters; the stored statistics are not read. Chunks of another repository cannot move a score. The test `test_chunks_a_repository_filtered_binding_excludes_never_move_its_bm25_scores` adds excluded chunks of different number and length and requires identical scores.
+- **No silent fallback to wider statistics.** If that computation does not finish within `lexical_timeout_ms`, the source gets no lexical candidates for the request, `lexical_scope_timeout` is recorded, and the semantic leg and the other sources carry on.
+- **Caller filters narrow candidates, not statistics.** A `path_prefix` filter a caller adds still ranks with the `N` and `df` of everything the binding allows.
 - **Scores from two sources are merged by value.** Their statistics differ, so this is the same approximation a multi-index search engine makes. Fusion uses ranks, which limits the effect.
 
 ### Tokenization
@@ -70,18 +72,23 @@ Local PostgreSQL 16 in Docker, one source holding 48,000 synthetic chunks of 150
 | Operation | Result |
 | --- | --- |
 | Apply the migration to a table that already holds 50,000 chunks | 0.05 s (no rewrite; indexes are created empty) |
-| Backfill | about 820 chunks per second, measured without the vector index |
-| Insert with the triggers | about 0.75 ms more per chunk |
+| Backfill | about 1,000 chunks per second, measured without the vector index |
+| Insert with the triggers and the three indexes | about 0.65 ms more per chunk |
 | Query, terms found in about 100 chunks | 13 to 16 ms |
 | Query, one term found in 99% of chunks | 240 ms |
 | Query, ten terms including that one | 870 ms |
-| GIN index / statistics table | 49 MB / 39 MB (160,000 distinct terms), beside a 154 MB heap |
+| Same queries, binding filtered to a repository of 36,000 of the chunks (statistics computed in the statement) | 16 ms, 135 ms, 540 ms |
+| Same queries, binding filtered by a column the scope index does not cover (`source_class`) | 30 ms, 190 ms, 750 ms |
+| GIN index / statistics table / scope index | 49 MB / 43 MB (160,000 distinct terms) / 3 MB, beside a 167 MB heap |
 
 The trade-off is in the last three query rows. PostgreSQL has no top-k pruning for this (no WAND), so **cost grows with the number of chunks in the source that contain at least one question term**. What bounds it:
 
 - at most `lexical_max_terms` (32) distinct question terms are scored, rarest first;
 - the statement has its own timeout, `lexical_timeout_ms` (3,000);
-- on timeout the request continues with the semantic candidates and records `lexical_unavailable`.
+- a statement never runs past the request's deadline either;
+- on timeout the request continues with the semantic candidates and records `lexical_unavailable` (`lexical_scope_timeout` for a filtered binding).
+
+A filtered binding costs about the same as the whole-source path. Its chunk count and total length come from the index `chunks_lexical_scope`, which covers initiative, source, profile and repository; a mandatory filter on another column reads those from the table instead, still inside the timeout.
 
 That is comfortable for sources up to roughly 10^5 chunks. Beyond that, common words in a question would time the leg out. The options then are to skip terms above a document-frequency share (an approximation of BM25, not implemented) or to move lexical search to a search service. Neither is needed for `dev`, and neither was introduced.
 
@@ -116,13 +123,23 @@ Bedrock `Rerank` (`bedrock-agent-runtime`), model `arn:aws:bedrock:us-east-1::fo
 | Semantic leg fails (embedding model or statement) | Lexical candidates are used | `semantic_unavailable` |
 | Lexical leg fails, or the migration is not applied | Semantic candidates are used | `lexical_unavailable` |
 | A leg is still running at the request budget | The other leg's candidates are used | `semantic_timeout`, `lexical_timeout` |
+| A stage has no free worker or waiting place | The stage is skipped at once, without queueing | `semantic_busy`, `lexical_busy`, `rerank_busy` |
+| BM25 for a filtered binding does not finish in time | That source gets no lexical candidates; other sources and the semantic leg are used | `lexical_scope_timeout` |
 | Both legs fail | Request fails | `knowledge_unavailable` |
 | Reranker errors or is throttled | Fused order | `rerank_unavailable` |
 | Reranker exceeds `rerank_timeout_ms` | Fused order | `rerank_timeout` |
 | Reranker answer is not a complete, valid ranking | Fused order | `rerank_invalid_response` |
 | No budget left before reranking | Fused order | `rerank_skipped_no_budget` |
 
-The whole request has a budget, `budget_ms` (8,000). The Rerank client makes one attempt, with no SDK retries.
+### Time and capacity
+
+The whole request has a budget, `budget_ms` (8,000), and returns within it. A thread that is already inside a model or database call cannot be interrupted, so three things limit what a stalled dependency can hold:
+
+- **Every stage knows the deadline.** No embedding call, database connection, source query or rerank call is started after it. A statement's timeout is the smaller of its own limit and the time left. The database connection waits at most the budget.
+- **Retrieval has its own Bedrock client for embeddings.** One attempt waits at most `embedding_timeout_ms` (3,000) for a reply, after at most 2 seconds to connect, and there is a single retry. A stalled embedding therefore releases its worker within about 11 seconds. The shared generation client keeps its 120-second read timeout and is no longer used to embed, in semantic-only mode as well. The Rerank client makes one attempt bounded by `rerank_timeout_ms`.
+- **Each stage has its own capacity.** Semantic, lexical and rerank each have `stage_workers` (8) threads and `stage_queue` (8) waiting places. Stalled embeddings fill only the semantic stage; lexical searches keep their workers. A full stage refuses new work immediately. Work that waited past its request's deadline is dropped unstarted when a worker reaches it.
+
+The test `test_overlapping_stalled_embeddings_leave_lexical_search_available_within_the_budget` holds every embedding call open and shows each overlapping request answering from the lexical leg inside its budget.
 
 ## Configuration
 
@@ -135,7 +152,7 @@ Terraform variables (stack `infrastructure/terraform/platform`), written to the 
 | `retrieval_settings` | `{}` | Any of the bounds below |
 | `embedding_model_id`, `embedding_dimensions`, `embedding_profile` | Titan V2, 1024, `titan-v2-1024` | Unchanged. A `cohere.embed-*` model ID now selects the Cohere request (`input_type: search_query`) |
 
-`retrieval_settings` keys: `candidates_per_leg` 30, `rerank_candidates` 20, `rrf_k` 60, `budget_ms` 8000, `rerank_timeout_ms` 3000, `rerank_document_chars` 4000, `rerank_input_chars` 60000, `lexical_timeout_ms` 3000, `lexical_max_terms` 32. An unknown key or an out-of-range value stops the agent at start-up.
+`retrieval_settings` keys: `candidates_per_leg` 30, `rerank_candidates` 20, `rrf_k` 60, `budget_ms` 8000, `rerank_timeout_ms` 3000, `rerank_document_chars` 4000, `rerank_input_chars` 60000, `lexical_timeout_ms` 3000, `lexical_max_terms` 32, `embedding_timeout_ms` 3000, `stage_workers` 8, `stage_queue` 8. No stage timeout may exceed `budget_ms`. An unknown key or an out-of-range value stops the agent at start-up.
 
 ### Exact settings for `dev`
 
@@ -163,10 +180,11 @@ With `retrieval_mode = "hybrid"` alone there is no IAM or network change: the le
 
 Order matters only in one place: apply the schema before turning hybrid on. Turning it on first is safe but pointless; the lexical leg reports `lexical_unavailable` until the schema exists.
 
-1. **Schema.** `scripts/deploy/platform.sh database`. It applies `knowledge.sql`, then `knowledge-lexical.sql`, then backfills, then sets the reader credential. Note that this command rotates the reader credential, as it always has.
-   - The migration adds two nullable columns, two statistics tables, five triggers, two indexes and seven functions. It does not rewrite `knowledge.chunks`, touch the embedding column or its index, or change a role. It is safe to run again.
+1. **Schema.** `scripts/deploy/platform.sh database`. It applies `knowledge.sql`, then `knowledge-lexical.sql`, then backfills, and only when the backfill is complete sets the reader credential. Note that this command rotates the reader credential, as it always has.
+   - The migration adds two nullable columns, two statistics tables, five triggers, three indexes and seven functions. It does not rewrite `knowledge.chunks`, touch the embedding column or its index, or change a role. It is safe to run again.
    - The indexes are created while every row's lexical columns are still empty, so creating them is immediate. They fill during the backfill.
-   - The backfill updates 500 chunks per statement until none are left, and prints how many it changed and how many remain. Each batch is its own short transaction; ingestion can run alongside. Every updated row is rewritten, so expect the table and its vector index to grow by up to the size of the backfilled rows until autovacuum reclaims the old versions, and expect the vector index, not the tokenizer, to set the pace on a large table.
+   - The backfill updates 500 chunks per statement until none are pending, and prints how many it changed.
+   - **Locked rows.** The backfill skips rows another transaction has locked, typically an ingestion replacing a document, so a batch can change nothing while rows are still pending. The command checks the pending count before it calls the backfill complete. While rows remain and a batch changes none, it waits and retries: 2, 4, 8, 16 and 32 seconds, six idle batches in all (`AIDLC_BACKFILL_ATTEMPTS`, `AIDLC_BACKFILL_WAIT_SECONDS`). If rows are still locked after that it exits with an error that says how many are pending. No credential has been changed at that point. Run the command again when the other transaction has finished; it continues where it stopped. Each batch is its own short transaction; ingestion can run alongside. Every updated row is rewritten, so expect the table and its vector index to grow by up to the size of the backfilled rows until autovacuum reclaims the old versions, and expect the vector index, not the tokenizer, to set the pace on a large table.
    - From then on the triggers maintain everything on every insert, update and delete. The ingestion function needs no change and no new privilege.
 2. **Check.** Through the RDS Data API:
    ```sql
@@ -192,6 +210,7 @@ DROP TRIGGER IF EXISTS chunks_lexical_deleted ON knowledge.chunks;
 DROP TRIGGER IF EXISTS chunks_lexical_truncated ON knowledge.chunks;
 DROP INDEX IF EXISTS knowledge.chunks_lexical;
 DROP INDEX IF EXISTS knowledge.chunks_lexical_pending;
+DROP INDEX IF EXISTS knowledge.chunks_lexical_scope;
 ALTER TABLE knowledge.chunks DROP COLUMN IF EXISTS lexical_tf;
 ALTER TABLE knowledge.chunks DROP COLUMN IF EXISTS lexical_length;
 DROP TABLE IF EXISTS knowledge.chunks_lexical_corpus;
