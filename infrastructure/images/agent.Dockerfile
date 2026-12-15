@@ -4,6 +4,10 @@
 #   docker buildx build --platform linux/arm64 -f infrastructure/images/agent.Dockerfile .
 FROM python:3.12-slim
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 # The knowledge database presents a certificate from the Amazon RDS certificate authority,
 # which is not in the system trust store. Verification stays on; the trust store is extended.
 ADD --chmod=644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /tmp/rds-ca.pem
