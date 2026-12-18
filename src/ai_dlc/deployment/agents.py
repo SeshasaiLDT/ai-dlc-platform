@@ -43,6 +43,7 @@ from ai_dlc.adapters.local_workspace import (
     SubprocessWorkspaceExecutor,
     TemporaryWorkspaceManager,
 )
+from ai_dlc.adapters.local_workspace.provider_source import ProviderGitMaterializer
 from ai_dlc.adapters.model_governance import InMemoryGovernanceLedger
 from ai_dlc.adapters.model_governance.bedrock import BedrockConverseProvider
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
@@ -77,6 +78,7 @@ from ai_dlc.composition.capability_agents import (
 )
 from ai_dlc.composition.operational import build_operational_state
 
+from .approvals import LinkedApprovalLookup, approval_repository
 from .config import DeploymentConfigError, load_config
 from .control_plane import _logger, _stdout_line
 from .platform import AwsClients, Platform, build_platform
@@ -147,6 +149,9 @@ def build_agent_dependencies(
             statement_timeout_ms=bound_ms,
             lexical_timeout_ms=settings.lexical_timeout_ms,
             lexical_max_terms=settings.lexical_max_terms,
+            # With durable configuration a knowledge store is a connection like any other:
+            # its status, assignment and validation are checked before every query.
+            runtime=platform.connection_runtime(ResourceType.KNOWLEDGE),
         )
 
     state = build_operational_state(
@@ -223,17 +228,34 @@ def build_agent_dependencies(
     workspace_handler = None
     if git is not None:
         runner = SafeProcessRunner({"git": Path(git)})
+        # A workspace is cloned from the provider the bound connection names, with that
+        # connection's credential, after the same checks every use of a connection passes.
+        # Without durable configuration there are no connections: nothing is cloned.
+        git_runtime = (
+            platform.connection_runtime(ResourceType.GIT_REPOSITORY)
+            if clients.secretsmanager is not None
+            else None
+        )
+        if git_runtime is None:
+            source = GitSourceNotConnected()
+        else:
+            # Credential helpers live beside the workspaces, never inside one.
+            helpers = Path(tempfile.mkdtemp(prefix="aidlc-git-helpers-"))
+            helpers.chmod(0o700)
+            source = ProviderGitMaterializer(git_runtime, runner, helper_root=helpers)
         workspace_handler = LocalWorkspaceToolHandler(
             GovernedWorkspaceService(
                 platform.tool_policy,
                 platform.bindings,
-                TemporaryWorkspaceManager(root, GitSourceNotConnected()),
+                TemporaryWorkspaceManager(root, source),
                 SubprocessWorkspaceExecutor(runner),
                 InMemoryCommitHandoffStore(),
                 InMemoryWorkspaceAuditSink(),
             )
         )
 
+    workspace_repository = DynamoDbWorkspaceRepository(clients.dynamodb, config.table_name)
+    executions = WorkspaceExecutionDirectory(workspace_repository)
     return CapabilityHostDependencies(
         authentication=platform.authentication,
         contexts=platform.contexts,
@@ -247,8 +269,15 @@ def build_agent_dependencies(
         check_records=DynamoDbCheckRecordStore(clients.dynamodb, config.table_name),
         artifacts=state.artifacts,
         generators=NoRecordedProvenance(),
-        executions=WorkspaceExecutionDirectory(
-            DynamoDbWorkspaceRepository(clients.dynamodb, config.table_name)
+        executions=executions,
+        **(
+            {}
+            if platform.connections is None
+            else {
+                "approvals": LinkedApprovalLookup(
+                    executions, workspace_repository, approval_repository(platform)
+                )
+            }
         ),
         telemetry=Fanout(MetricsTelemetry(state.metrics), TracingTelemetry(state.tracer)),
     )

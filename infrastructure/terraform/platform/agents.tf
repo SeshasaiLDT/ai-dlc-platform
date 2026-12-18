@@ -264,19 +264,26 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
     AIDLC_CAPABILITY_BIND_PORT            = "9000"
     AIDLC_CAPABILITY_ENDPOINT_PATH        = "/"
 
-    AIDLC_DEPLOY_ENVIRONMENT          = var.environment
-    AIDLC_DEPLOY_BUILD_ID             = var.build_id
-    AIDLC_DEPLOY_REGION               = var.region
-    AIDLC_DEPLOY_TABLE_NAME           = local.table_name
-    AIDLC_DEPLOY_PAYLOAD_BUCKET       = aws_s3_bucket.this["payload"].id
-    AIDLC_DEPLOY_ARTIFACT_BUCKETS     = jsonencode(local.artifact_buckets)
-    AIDLC_DEPLOY_OIDC_ISSUER          = local.oidc_issuer
-    AIDLC_DEPLOY_OIDC_JWKS_URI        = local.oidc_jwks_uri
-    AIDLC_DEPLOY_OIDC_AUDIENCES       = local.oidc_client_id
-    AIDLC_DEPLOY_IDENTITY_PROVIDER    = local.identity_provider
-    AIDLC_DEPLOY_SEED_URI             = local.seed_uri
-    AIDLC_DEPLOY_SECRET_PREFIX        = var.secret_prefix
-    AIDLC_DEPLOY_CONFIGURATION_STORE  = var.configuration_store
+    AIDLC_DEPLOY_ENVIRONMENT         = var.environment
+    AIDLC_DEPLOY_BUILD_ID            = var.build_id
+    AIDLC_DEPLOY_REGION              = var.region
+    AIDLC_DEPLOY_TABLE_NAME          = local.table_name
+    AIDLC_DEPLOY_PAYLOAD_BUCKET      = aws_s3_bucket.this["payload"].id
+    AIDLC_DEPLOY_ARTIFACT_BUCKETS    = jsonencode(local.artifact_buckets)
+    AIDLC_DEPLOY_OIDC_ISSUER         = local.oidc_issuer
+    AIDLC_DEPLOY_OIDC_JWKS_URI       = local.oidc_jwks_uri
+    AIDLC_DEPLOY_OIDC_AUDIENCES      = local.oidc_client_id
+    AIDLC_DEPLOY_IDENTITY_PROVIDER   = local.identity_provider
+    AIDLC_DEPLOY_SEED_URI            = local.seed_uri
+    AIDLC_DEPLOY_SECRET_PREFIX       = var.secret_prefix
+    AIDLC_DEPLOY_CONFIGURATION_STORE = var.configuration_store
+    AIDLC_DEPLOY_CONNECTION_HOSTS    = join(",", var.connection_hosts)
+    # Enterprise tools leave the runtime only as signed MCP calls to this Gateway. The
+    # permission to call it and to write invocation records comes from the Gateway stack.
+    AIDLC_DEPLOY_GATEWAY_URL          = local.gateway_url
+    AIDLC_DEPLOY_GATEWAY_ID           = local.gateway_id
+    AIDLC_DEPLOY_GATEWAY_TARGETS      = jsonencode(local.gateway_target_ids)
+    AIDLC_DEPLOY_INVOCATION_TABLE     = local.invocation_table
     AIDLC_DEPLOY_EMBEDDING_MODEL_ID   = var.embedding_model_id
     AIDLC_DEPLOY_EMBEDDING_DIMENSIONS = tostring(var.embedding_dimensions)
     AIDLC_DEPLOY_EMBEDDING_PROFILE    = var.embedding_profile

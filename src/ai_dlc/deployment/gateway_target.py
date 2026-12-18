@@ -16,8 +16,9 @@ It requires durable configuration (``AIDLC_DEPLOY_CONFIGURATION_STORE=dynamodb``
 exist nowhere else. The function's role reads configuration, consumes invocation records and
 reads its own connection type's secrets. It writes only audit events and never bootstraps.
 
-Approvals are process-local in this deployment (see ``control_plane.py``), so an operation
-whose policy requires approval is denied here rather than run without one.
+Approvals are durable (``approvals.py``): an operation whose policy requires approval runs
+only when the stored record named by the invocation is approved for exactly this principal,
+initiative, operation and target. With no such record it is denied here.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from ai_dlc.application.resource_bindings import ResourceType
 from ai_dlc.application.servicenow import GovernedServiceNowService, ServiceNowMcpToolHandler
 
 from .agents import boto_clients
+from .approvals import approval_repository, approval_service
 from .config import DeploymentConfigError, load_config
 from .platform import AwsClients, Platform, build_platform
 from .seed import load_seed
@@ -107,23 +109,31 @@ def build_gateway_target(
         platform.connection_catalog,
     )
     policy, bindings = platform.tool_policy, platform.bindings
+    trail = AuditTrail(DynamoDbAuditStore(clients.dynamodb, config.table_name))
+    # Read-only use: this function checks approvals, it never creates or decides one.
+    approvals = approval_service(platform, approval_repository(platform))
     jira = GovernedJiraService(
-        policy, bindings, JiraCloudProvider(runtime, client_factory), ToolAuditLog(logger, "jira")
+        policy,
+        bindings,
+        JiraCloudProvider(runtime, client_factory),
+        ToolAuditLog(logger, "jira"),
+        approvals=approvals,
     )
     servicenow = GovernedServiceNowService(
         policy,
         bindings,
         ServiceNowTableProvider(runtime, client_factory),
         ToolAuditLog(logger, "servicenow"),
+        approvals=approvals,
     )
     git = GovernedRemoteGitService(
         policy,
         bindings,
         LiveGitProviderRegistry(runtime, client_factory),
         ToolAuditLog(logger, "git"),
+        approvals=approvals,
     )
     catalog = GatewayCatalog.from_handlers()
-    trail = AuditTrail(DynamoDbAuditStore(clients.dynamodb, config.table_name))
     router = GatewayRouter(
         catalog,
         GatewayDiscovery(catalog, platform.tool_policies),
@@ -149,13 +159,57 @@ def invocation_registry(platform: Platform) -> TrustedInvocationRegistry:
     )
 
 
+_GATEWAY_KEYS = {
+    "gateway_url": "AIDLC_DEPLOY_GATEWAY_URL",
+    "gateway_id": "AIDLC_DEPLOY_GATEWAY_ID",
+    "gateway_targets": "AIDLC_DEPLOY_GATEWAY_TARGETS",
+    "invocation_table": "AIDLC_DEPLOY_INVOCATION_TABLE",
+}
+
+
+def gateway_environment(environ, get_parameter) -> dict[str, str]:
+    """The environment plus the Gateway's identifiers from its parameter.
+
+    A target's own ID exists only after the Gateway target that points at this function is
+    created, so it cannot be one of the function's environment variables. The deployment
+    writes the identifiers (none secret) to one parameter; ``AIDLC_DEPLOY_GATEWAY_PARAMETER``
+    names it and ``get_parameter(name)`` returns its string. Values set in the environment
+    win, and anything but the four expected keys is refused.
+    """
+    merged = dict(environ)
+    name = merged.get("AIDLC_DEPLOY_GATEWAY_PARAMETER")
+    if not name:
+        return merged
+    try:
+        document = json.loads(get_parameter(name))
+        if not isinstance(document, dict) or set(document) != set(_GATEWAY_KEYS):
+            raise ValueError
+        for key, variable in _GATEWAY_KEYS.items():
+            value = document[key]
+            text = json.dumps(value) if key == "gateway_targets" else value
+            if not isinstance(text, str) or not text:
+                raise ValueError
+            merged.setdefault(variable, text)
+    except Exception:
+        raise DeploymentConfigError("AIDLC_DEPLOY_GATEWAY_PARAMETER") from None
+    return merged
+
+
 _target: GatewayLambdaTarget | None = None
 
 
 def handler(event, context=None):
     global _target
     if _target is None:
-        config = load_config(os.environ)
+        region = os.environ.get("AIDLC_DEPLOY_REGION", "")
+        config = load_config(
+            gateway_environment(
+                os.environ,
+                lambda name: boto_clients(region, "ssm")["ssm"].get_parameter(Name=name)[
+                    "Parameter"
+                ]["Value"],
+            )
+        )
         made = boto_clients(config.region, "dynamodb", "s3", "secretsmanager")
         clients = AwsClients(
             dynamodb=made["dynamodb"], s3=made["s3"], secretsmanager=made["secretsmanager"]

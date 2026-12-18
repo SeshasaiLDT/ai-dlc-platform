@@ -44,9 +44,9 @@ def synthesize_gateway_template(catalog: GatewayCatalog) -> dict[str, object]:
     """No physical resource bindings or credentials enter the template."""
     params = {
         "Environment": {"Type": "String", "AllowedPattern": "[a-z][a-z0-9-]*"},
-        "RuntimeRoleName": {
-            "Type": "String",
-            "Description": "Existing agent harness IAM role name",
+        "RuntimeRoleNames": {
+            "Type": "CommaDelimitedList",
+            "Description": "Existing agent runtime IAM role names, one per capability agent",
         },
     }
     domains = {
@@ -139,7 +139,7 @@ def synthesize_gateway_template(catalog: GatewayCatalog) -> dict[str, object]:
             "Type": "AWS::IAM::Policy",
             "Properties": {
                 "PolicyName": {"Fn::Sub": "aidlc-${Environment}-gateway-invoke"},
-                "Roles": [{"Ref": "RuntimeRoleName"}],
+                "Roles": {"Ref": "RuntimeRoleNames"},
                 "PolicyDocument": {
                     "Version": "2012-10-17",
                     "Statement": [
@@ -156,7 +156,7 @@ def synthesize_gateway_template(catalog: GatewayCatalog) -> dict[str, object]:
             "Type": "AWS::IAM::Policy",
             "Properties": {
                 "PolicyName": {"Fn::Sub": "aidlc-${Environment}-invocation-write"},
-                "Roles": [{"Ref": "RuntimeRoleName"}],
+                "Roles": {"Ref": "RuntimeRoleNames"},
                 "PolicyDocument": {
                     "Version": "2012-10-17",
                     "Statement": [

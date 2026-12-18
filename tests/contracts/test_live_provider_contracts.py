@@ -41,6 +41,7 @@ from ai_dlc.application.connections.models import (
     AccessMode,
     Connection,
     ConnectionStatus,
+    endpoint_fingerprint,
 )
 from ai_dlc.application.connections.ports import ConnectionEndpoint, ProbeFailure
 from ai_dlc.application.connections.runtime import ConnectionRuntime
@@ -317,7 +318,12 @@ class World:
         self.secret_name = (
             f"aidlc/test/connections/{spec.resource_type.value.replace('_', '-')}/{self.alias}"
         )
-        self.store = InMemorySecretStore({self.secret_name: secret or spec.secret})
+        # Every secret names the one host it may be sent to, as an operator writes it.
+        host = httpx.URL(spec.settings["base_url"]).host
+        bound = lambda document: {"allowed_hosts": [host], **document}  # noqa: E731
+        self.store = InMemorySecretStore({self.secret_name: bound(secret or spec.secret)})
+        rotate = self.store.rotate
+        self.store.rotate = lambda name, document: rotate(name, bound(document))
         self.connections = Connections()
         self.connections.insert(
             Connection(
@@ -329,13 +335,20 @@ class World:
                 access=access,
                 initiatives=frozenset(initiatives),
                 status=status,
+                # Tested by an administrator: an untested connection is never used.
+                validated_endpoint=endpoint_fingerprint(
+                    connection_provider or spec.provider_id, spec.settings
+                ),
                 revision=1,
                 created_at=NOW,
                 updated_at=NOW,
             )
         )
         self.runtime = ConnectionRuntime(
-            self.connections, ConnectionSecrets(self.store, environment="test"), default_catalog()
+            self.connections,
+            ConnectionSecrets(self.store, environment="test"),
+            # The self-managed GitLab host is one this deployment approved.
+            default_catalog(allowed_hosts=("gitlab.example.com",)),
         )
         self.requests: list[httpx.Request] = []
         self.routes: dict[tuple[str, str], list] = {}

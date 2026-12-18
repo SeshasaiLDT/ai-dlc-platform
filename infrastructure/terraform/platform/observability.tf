@@ -6,11 +6,10 @@
 # template defines.
 
 locals {
-  table_name      = "${local.name}-operational-state"
-  table_arn       = "arn:${local.partition}:dynamodb:${var.region}:${var.account_id}:table/${local.table_name}"
-  templates       = "${path.module}/../.."
-  dashboard_name  = "${local.name}-platform"
-  gateway_enabled = var.enterprise_gateway != null
+  table_name     = "${local.name}-operational-state"
+  table_arn      = "arn:${local.partition}:dynamodb:${var.region}:${var.account_id}:table/${local.table_name}"
+  templates      = "${path.module}/../.."
+  dashboard_name = "${local.name}-platform"
 }
 
 resource "aws_cloudformation_stack" "operational_state" {
@@ -39,24 +38,6 @@ resource "aws_cloudformation_stack" "observability" {
   parameters = {
     AlarmTopicArn = aws_sns_topic.alarms.arn
     DashboardName = local.dashboard_name
-  }
-}
-
-resource "aws_cloudformation_stack" "enterprise_gateway" {
-  count         = local.gateway_enabled ? 1 : 0
-  name          = "${local.name}-enterprise-gateway"
-  template_body = file("${local.templates}/agentcore/gateway.json")
-  capabilities  = ["CAPABILITY_IAM"]
-
-  parameters = {
-    Environment                  = var.environment
-    RuntimeRoleName              = var.enterprise_gateway.runtime_role_name
-    JiraTargetFunctionName       = var.enterprise_gateway.jira_function
-    JiraTargetRoleName           = var.enterprise_gateway.jira_role
-    ServiceNowTargetFunctionName = var.enterprise_gateway.servicenow_function
-    ServiceNowTargetRoleName     = var.enterprise_gateway.servicenow_role
-    GitTargetFunctionName        = var.enterprise_gateway.git_function
-    GitTargetRoleName            = var.enterprise_gateway.git_role
   }
 }
 

@@ -204,19 +204,24 @@ class DynamoDbInitiativeRepository:
             if self._read(initiative.id) is not None:
                 raise InitiativeAlreadyExistsError(initiative.id)
             raise InitiativeRevisionConflictError(initiative.id)
-        absent = ("not_exists", "pk")
         try:
-            self._table.transact(
-                [
-                    self._table.put_op(_current_item(initiative, 1), absent),
-                    self._table.put_op(_revision_item(revision), absent),
-                    self._table.put_op(_directory_item(initiative.id), absent),
-                ]
-            )
+            self._table.transact(self.creation_operations(initiative, revision))
         except TransactionRejected as error:
             if error.failed[:1] == (True,):
                 raise InitiativeAlreadyExistsError(initiative.id) from None
             raise StoreUnavailable from None
+
+    def creation_operations(
+        self, initiative: RegisteredInitiative, revision: ConfigurationRevision
+    ) -> list[dict]:
+        """The conditional writes that create an initiative, for a caller that must commit
+        them together with something else (onboarding adds the first administrator)."""
+        absent = ("not_exists", "pk")
+        return [
+            self._table.put_op(_current_item(initiative, 1), absent),
+            self._table.put_op(_revision_item(revision), absent),
+            self._table.put_op(_directory_item(initiative.id), absent),
+        ]
 
     def find_by_id(self, initiative_id: str) -> RegisteredInitiative | None:
         found = self._read(initiative_id)

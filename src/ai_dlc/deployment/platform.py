@@ -40,6 +40,13 @@ from ai_dlc.application.authorization import AuthorizationService, RoleGrant, Ro
 from ai_dlc.application.authorization.ports import MembershipVersionConflictError
 from ai_dlc.application.capability_agents.settings import StaticCapabilitySettings
 from ai_dlc.application.connections.catalog import ConnectionCatalog, default_catalog
+from ai_dlc.application.connections.models import (
+    AccessMode,
+    Connection,
+    ConnectionExists,
+    endpoint_fingerprint,
+)
+from ai_dlc.application.connections.runtime import ConnectionRuntime
 from ai_dlc.application.gateway.context import GatewayContextResolver
 from ai_dlc.application.initiatives import InitiativeRegistry
 from ai_dlc.application.initiatives.errors import InitiativeAlreadyExistsError
@@ -51,7 +58,7 @@ from ai_dlc.application.resource_bindings import (
     ResourceType,
 )
 from ai_dlc.application.resource_bindings.errors import BindingExistsError
-from ai_dlc.application.secrets import ConnectionSecrets
+from ai_dlc.application.secrets import ConnectionSecrets, SecretRef
 from ai_dlc.application.tool_policy import ToolPolicyService
 from ai_dlc.domain.identity import AdminPermission, InitiativeMembership, Principal, Role
 
@@ -151,6 +158,67 @@ class Platform:
             allowed_types=frozenset(allowed),
         )
 
+    def connection_runtime(self, *allowed: ResourceType) -> ConnectionRuntime | None:
+        """The check every use of a connection passes, for the named types. None when this
+        deployment's configuration is the seed, which has no connection records."""
+        if self.connections is None or self.connection_catalog is None:
+            return None
+        return ConnectionRuntime(self.connections, self.secrets(*allowed), self.connection_catalog)
+
+
+def migrate_knowledge_connections(config: DeploymentConfig, stores: _Stores, clock) -> int:
+    """Give every stored knowledge binding the connection record retrieval now requires.
+
+    Before connections existed a knowledge binding named a secret alias and nothing else.
+    With durable configuration, retrieval checks a connection record first, so a binding
+    created earlier (from the seed or by hand) would stop working. For each such alias with
+    no connection, this creates one: the alias as its id, enabled, read-only, offered to
+    exactly the initiatives whose stored bindings already use it. It is marked validated
+    because nothing about where it points is new: a pgvector connection has no settings, and
+    its host is part of the secret that was already in use.
+
+    Create-only and idempotent. An existing connection is never changed, so an administrator
+    who later disables one or withdraws an initiative is not undone by the next cold start.
+    """
+    if not stores.durable or stores.connections is None:
+        return 0
+    aliases: dict[str, set[str]] = {}
+    for binding in stores.bindings.list_all():
+        if (
+            binding.key.resource_type is ResourceType.KNOWLEDGE
+            and binding.key.environment == config.environment
+        ):
+            aliases.setdefault(binding.details.connection_alias, set()).add(
+                binding.key.initiative_id
+            )
+    now, created = (clock or (lambda: datetime.now(UTC)))().astimezone(UTC), 0
+    for alias, initiatives in sorted(aliases.items()):
+        if stores.connections.find(alias) is not None:
+            continue
+        try:
+            connection = Connection(
+                connection_id=alias,
+                provider_id="pgvector",
+                display_name=f"Knowledge store {alias}"[:120],
+                settings={},
+                secret_ref=SecretRef(
+                    config.secret_prefix, config.environment, ResourceType.KNOWLEDGE, alias
+                ).name,
+                access=AccessMode.READ_ONLY,
+                initiatives=frozenset(initiatives),
+                validated_endpoint=endpoint_fingerprint("pgvector", {}),
+                revision=1,
+                created_at=now,
+                updated_at=now,
+            )
+            stores.connections.insert(connection)
+        except ConnectionExists:
+            continue  # another cold start got there first
+        except ValueError:
+            continue  # an alias that cannot be a connection id stays unconnected: refused
+        created += 1
+    return created
+
 
 def build_platform(
     config: DeploymentConfig,
@@ -246,6 +314,8 @@ def build_platform(
             except BindingExistsError:
                 if not stores.durable:
                     raise
+    if create:
+        migrate_knowledge_connections(config, stores, clock)
     # Tool policy comes from the reviewed seed. With none seeded, every governed write and
     # enterprise tool is denied, whatever is connected.
     tool_policies = InMemoryToolPolicyRepository(tuple(item.typed() for item in seed.tool_policies))

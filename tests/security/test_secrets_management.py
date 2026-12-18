@@ -339,14 +339,17 @@ def test_denied_or_missing_database_credentials_fail_retrieval_closed(world):
     assert SECRET_NAME not in json.dumps(done) and "AccessDenied" not in json.dumps(done)
 
 
-@pytest.mark.parametrize(
-    ("store", "expected"), [(None, False), ("seed", False), ("dynamodb", True)]
-)
-def test_the_control_plane_has_a_secret_store_only_when_it_administers_connections(
-    monkeypatch, store, expected
-):
-    """By default the control plane is composed without any secret store. It gets one only
-    when configuration is administered there, to validate the connections it manages."""
+def test_the_control_plane_is_composed_without_any_secret_store():
+    import inspect
+
+    from ai_dlc.deployment import lambda_entry
+
+    assert "secretsmanager" not in inspect.getsource(lambda_entry)
+
+
+@pytest.mark.parametrize("store", [None, "seed", "dynamodb"])
+def test_the_control_plane_builds_no_secret_client_in_any_configuration_mode(monkeypatch, store):
+    """Administering connections does not change this: validation runs in its own function."""
     from ai_dlc.deployment import lambda_entry
 
     asked: list[tuple[str, ...]] = []
@@ -376,7 +379,26 @@ def test_the_control_plane_has_a_secret_store_only_when_it_administers_connectio
     monkeypatch.setattr(lambda_entry.os, "environ", environ)
     with pytest.raises(Stop):
         lambda_entry._build()
-    assert ("secretsmanager" in asked[0]) is expected
+    assert "secretsmanager" not in asked[0]
+
+
+def test_connection_administration_never_reads_a_secret_in_the_control_plane():
+    """The store the control plane is given refuses every read, and the modules that make up
+    connection administration contain no secret read to refuse."""
+    import inspect
+
+    from ai_dlc.application.console import connections
+    from ai_dlc.application.secrets import SecretAccessDeniedError
+    from ai_dlc.deployment import control_plane
+
+    with pytest.raises(SecretAccessDeniedError):
+        control_plane.NoSecretAccess().get("aidlc/staging/connections/jira/anything")
+    source = inspect.getsource(connections)
+    for read in (".resolve(", ".resolve_for(", ".with_rotation(", ".reveal("):
+        assert read not in source, read
+    plane = inspect.getsource(control_plane)
+    assert "platform.secrets(" not in plane and "SecretsManagerStore" not in plane
+    assert "attach_live_probes" not in plane and "PgVectorProbe" not in plane
 
 
 # -- nothing secret-shaped is committed -----------------------------------------------------------

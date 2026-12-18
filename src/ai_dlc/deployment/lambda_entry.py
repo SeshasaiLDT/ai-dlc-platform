@@ -26,13 +26,13 @@ def _build() -> LambdaAdapter:
     config = load_config(os.environ)
     names = ["dynamodb", "s3", "bedrock-agentcore-control", "lambda"]
     if config.configuration_store == "dynamodb":
-        # Connection validation reads connection secrets; model configuration lists Bedrock.
-        names += ["secretsmanager", "bedrock"]
+        # Model configuration lists Bedrock's models. No secret client: the control plane
+        # never reads a connection secret; the validation functions do.
+        names += ["bedrock"]
     made = boto_clients(config.region, *names)
     clients = AwsClients(
         dynamodb=made["dynamodb"],
         s3=made["s3"],
-        secretsmanager=made.get("secretsmanager"),
         bedrock=made.get("bedrock"),
         agentcore_control=made["bedrock-agentcore-control"],
         lambda_=made["lambda"],

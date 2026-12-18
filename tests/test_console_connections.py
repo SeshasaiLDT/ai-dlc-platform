@@ -52,7 +52,9 @@ def create(world, connection_id="acme-github", provider="github", *, by=ROOT, **
         settings={"owner": "trusted-owner"}
         if provider in {"github", "gitlab", "bitbucket"}
         else {"base_url": "https://example.atlassian.net"}
-        if provider in {"jira", "servicenow"}
+        if provider == "jira"
+        else {"base_url": "https://example.service-now.com"}
+        if provider == "servicenow"
         else {},
         secret_ref=parts.secret_name(provider, connection_id),
         access="read_only" if provider == "pgvector" else "read_write",
@@ -314,7 +316,7 @@ def test_a_secret_limited_to_other_initiatives_fails_validation(world):
     )
     create(world, initiatives=(ALPHA,))
     view = world.services.connections.test(c.ConnectionRef(connection_id="acme-github"), ROOT)
-    assert view.last_error == "secret_access_denied"
+    assert view.last_error == "secret_initiatives_not_allowed"
     assert world.parts.probes["github"].calls == []
 
 
@@ -326,7 +328,7 @@ def test_rotation_rereads_the_secret_records_the_new_version_and_revalidates(wor
     # The provider starts refusing the old credential; nothing was rotated yet.
     parts.probes["github"].rejected_versions.add("v1")
     assert connections.test(ref, ROOT).last_error == "credential_rejected"
-    parts.put_secret("github", "acme-github", {"token": "ghp-second-not-real"})
+    parts.put_secret("github", "acme-github", {**SECRETS["github"], "token": "ghp-second-not-real"})
     view = connections.rotate(c.RotateConnection(connection_id="acme-github"), ROOT)
     assert (view.health, view.secret_version) == ("healthy", "v2")
     assert view.secret_rotated_at is not None and view.audit_recorded is True
@@ -341,11 +343,11 @@ def test_a_check_that_meets_a_rotated_credential_retries_once_with_the_new_one()
     from ai_dlc.application.secrets import ConnectionSecrets
 
     cached = ConnectionSecrets(parts.secret_store, environment=ENVIRONMENT, ttl_seconds=300)
-    world.services.connections._secrets = cached
+    parts.checker._secrets = cached
     ready(world)
     ref = c.ConnectionRef(connection_id="acme-github")
     assert world.services.connections.test(ref, ROOT).secret_version == "v1"
-    parts.put_secret("github", "acme-github", {"token": "ghp-second-not-real"})
+    parts.put_secret("github", "acme-github", {**SECRETS["github"], "token": "ghp-second-not-real"})
     parts.probes["github"].rejected_versions.add("v1")
     parts.probes["github"].calls.clear()
     view = world.services.connections.test(ref, ROOT)
@@ -608,6 +610,19 @@ def test_the_runtime_gives_an_adapter_a_credential_only_for_an_allowed_call(worl
     ready(world, access="read_only")
     ready(world, "acme-jira", "jira")
     runtime = ConnectionRuntime(parts.connections, parts.secrets, parts.catalog)
+    # A connection that has never been tested is not used at all.
+    with pytest.raises(ConnectionUnavailable) as untested:
+        runtime.use(
+            ResourceType.GIT_REPOSITORY,
+            "acme-github",
+            initiative_id=ALPHA,
+            write=False,
+            call=lambda endpoint, secret: "sent",
+        )
+    assert untested.value.code == "connection_unvalidated"
+    for connection_id in ("acme-github", "acme-jira"):
+        tested = world.services.connections.test(c.ConnectionRef(connection_id=connection_id), ROOT)
+        assert tested.health == "healthy" and tested.validation_required is False
     seen = []
 
     def call(endpoint, secret):
@@ -814,3 +829,137 @@ def test_concurrent_binding_writes_cannot_both_pass_the_isolation_rules():
     bound = world.parts.bindings.list(environment=ENVIRONMENT, initiative_id=BETA)
     assert [b.key.logical_resource_id for b in bound] == ["architecture"]
     assert world.parts.bindings.list(environment=ENVIRONMENT, initiative_id=ALPHA) == ()
+
+
+# -- a validation result belongs to the revision it tested ---------------------------------------
+
+
+def _during_check(world, act):
+    world.parts.probes["github"].during = act
+
+
+def stored(world, connection_id="acme-github"):
+    return world.parts.connections.find(connection_id)
+
+
+@pytest.fixture
+def hosted(world):
+    """Two approved hosts and a secret valid for both, so an edit can move between them."""
+    world.parts.catalog._allowed_hosts = ("github.corp.example",)
+    world.parts.put_secret(
+        "github",
+        "acme-github",
+        {**SECRETS["github"], "allowed_hosts": ["api.github.com", "github.corp.example"]},
+    )
+    create(world)
+    return world
+
+
+def test_a_result_for_an_endpoint_that_was_changed_mid_check_is_discarded(hosted):
+    world, connections = hosted, hosted.services.connections
+    ref = c.ConnectionRef(connection_id="acme-github")
+    tested = connections.get(ref, ROOT)
+    _during_check(
+        world,
+        lambda: update(
+            world,
+            tested,
+            settings={**tested.settings, "base_url": "https://github.corp.example/api/v3"},
+        ),
+    )
+    # The probe "succeeds" against api.github.com while the record moves to another host.
+    assert code(lambda: connections.test(ref, ROOT)) == "stale_connection"
+    after = stored(world)
+    assert after.settings["base_url"] == "https://github.corp.example/api/v3"
+    # Nothing of the stale success reached the new record: it is not healthy, not validated.
+    assert (after.health.value, after.last_validated_at, after.validated_endpoint) == (
+        "unknown",
+        None,
+        None,
+    )
+    assert after.validation_required is True and after.revision == tested.revision + 1
+    actions = [action for action, _ in world.audit_actions("connection", "acme-github", None)]
+    assert "connection.validated" not in actions
+    assert "connection.validation_failed" in actions
+    # The administrator reloads and tests what is actually stored.
+    assert connections.test(ref, ROOT).health == "healthy"
+    assert stored(world).validated_endpoint == stored(world).endpoint
+
+
+def test_a_stale_failure_is_not_recorded_against_a_reconfigured_connection(hosted):
+    world, connections = hosted, hosted.services.connections
+    ref = c.ConnectionRef(connection_id="acme-github")
+    assert connections.test(ref, ROOT).health == "healthy"
+    view = connections.get(ref, ROOT)
+    world.parts.probes["github"].failure = "endpoint_unreachable"
+    _during_check(world, lambda: update(world, view, display_name="Renamed meanwhile"))
+    assert code(lambda: connections.test(ref, ROOT)) == "stale_connection"
+    after = stored(world)
+    assert (after.display_name, after.health.value, after.last_error) == (
+        "Renamed meanwhile",
+        "healthy",
+        None,
+    )
+
+
+def test_a_rotation_check_that_raced_a_disable_does_not_touch_the_record(hosted):
+    world, connections = hosted, hosted.services.connections
+    view = connections.get(c.ConnectionRef(connection_id="acme-github"), ROOT)
+    _during_check(
+        world,
+        lambda: connections.set_status(
+            c.SetConnectionStatus(
+                connection_id="acme-github", enabled=False, expected_revision=view.revision
+            ),
+            ROOT,
+        ),
+    )
+    rotate = c.RotateConnection(connection_id="acme-github")
+    assert code(lambda: connections.rotate(rotate, ROOT)) == "stale_connection"
+    after = stored(world)
+    assert (after.status.value, after.health.value, after.secret_version) == (
+        "disabled",
+        "unknown",
+        None,
+    )
+
+
+def test_two_administrators_testing_at_once_record_one_result(hosted):
+    world, connections = hosted, hosted.services.connections
+    ref = c.ConnectionRef(connection_id="acme-github")
+    inner = []
+    _during_check(world, lambda: inner.append(connections.test(ref, ROOT)))
+    assert code(lambda: connections.test(ref, ROOT)) == "stale_connection"
+    assert inner[0].health == "healthy"
+    assert stored(world).revision == inner[0].revision
+
+
+def test_the_checker_refuses_a_revision_that_is_no_longer_current(hosted):
+    world = hosted
+    from ai_dlc.application.connections.validation import StaleCheck
+
+    view = world.services.connections.get(c.ConnectionRef(connection_id="acme-github"), ROOT)
+    update(world, view, display_name="Moved on")
+    with pytest.raises(StaleCheck):
+        world.parts.checker.validate("acme-github", expected_revision=view.revision)
+    assert world.parts.probes["github"].calls == []
+
+
+def test_targets_name_their_connection_and_a_changed_connection_refuses_them(hosted):
+    world, connections = hosted, hosted.services.connections
+    ref = c.ConnectionRef(connection_id="acme-github")
+    connections.test(ref, ROOT)
+    found = connections.targets(c.ListTargets(connection_id="acme-github"), ROOT)
+    assert (found.connection_id, found.connection_revision) == (
+        "acme-github",
+        stored(world).revision,
+    )
+    update(world, connections.get(ref, ROOT), display_name="Changed after discovery")
+    assert code(lambda: assign(world, connection_revision=found.connection_revision)) == (
+        "stale_connection"
+    )
+    # Tested and discovered again at the current revision, the same assignment is accepted.
+    connections.test(ref, ROOT)
+    fresh = connections.targets(c.ListTargets(connection_id="acme-github"), ROOT)
+    assigned = assign(world, connection_revision=fresh.connection_revision)
+    assert assigned.connection_id == "acme-github"

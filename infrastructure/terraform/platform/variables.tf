@@ -154,7 +154,11 @@ variable "connection_secrets" {
 }
 
 variable "agent_secret_types" {
-  description = "Binding types whose connection secrets each capability agent may read. Nothing else is readable."
+  description = <<-EOT
+    Binding types whose connection secrets each capability agent may read. Nothing else is
+    readable. Add "git-repository" to a capability (normally implementation) for it to clone
+    bound repositories into a workspace with the connection's credential.
+  EOT
   type        = map(list(string))
   default = {
     investigation  = ["knowledge"]
@@ -201,7 +205,9 @@ variable "platform_admins" {
 variable "connection_hosts" {
   description = <<-EOT
     DNS names (or parent domains) a connection's URL may point at, for example
-    ["api.github.com", "atlassian.net", "service-now.com"]. Empty allows any public HTTPS host.
+    ["github.corp.example"]. Each provider's own service (api.github.com, gitlab.com,
+    api.bitbucket.org, <tenant>.atlassian.net, <tenant>.service-now.com) is always allowed for
+    that provider; list only self-hosted instances here. Any other host is refused.
   EOT
   type        = list(string)
   default     = []
@@ -441,19 +447,24 @@ variable "log_retention_days" {
   default = 30
 }
 
-variable "enterprise_gateway" {
+variable "enterprise_tools_enabled" {
   description = <<-EOT
-    Deploy the existing AgentCore Gateway CloudFormation stack. Requires the three governed
-    target Lambda functions, which are not part of this repository yet; leave null until then.
+    Deploy the AgentCore Gateway, its Jira, ServiceNow and Git target functions and the
+    one-use invocation table, and connect the agent runtimes to them. Needs
+    configuration_store = "dynamodb" and enable_nat_egress = true. Off, agents have no
+    enterprise tools and every such call fails closed.
   EOT
-  type = object({
-    runtime_role_name   = string
-    jira_function       = string
-    jira_role           = string
-    servicenow_function = string
-    servicenow_role     = string
-    git_function        = string
-    git_role            = string
-  })
-  default = null
+  type        = bool
+  default     = false
+}
+
+variable "enterprise_gateway_url" {
+  description = "The Gateway's MCP endpoint, if it differs from the one derived from its identifier."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.enterprise_gateway_url == null || can(regex("^https://", var.enterprise_gateway_url))
+    error_message = "The Gateway URL is an https:// URL."
+  }
 }

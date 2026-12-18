@@ -11,7 +11,7 @@ already existed.
 | Concern | Existing contract reused | What this adds |
 | --- | --- | --- |
 | Which physical system a logical resource is | `ResourceBindingRegistry` ([resource-resolution](resource-resolution.md)) | a durable repository, and an access ceiling (`read`/`write`) on each binding |
-| Credentials | `ConnectionSecrets` / `SecretRef` ([secrets](../security/secrets-and-credentials.md)) | `resolve_for` (administrative validation) and `reference` (the one valid name) |
+| Credentials | `ConnectionSecrets` / `SecretRef` ([secrets](../security/secrets-and-credentials.md)) | `reference` (the one valid name), `allowed_hosts` in the secret, and a validation function that is the only administrative reader |
 | Who may administer | `AuthorizationService`: `platform.manage`, `initiative.policy.manage` | a durable platform-administrator repository with a deployment bootstrap |
 | Initiative configuration, budgets, escalation, review policy | Initiative Profile via `initiative.validate` / `initiative.activate` | `initiative.onboard`; durable initiative and membership repositories |
 | Model deployments | `ModelRegistryAdmin` / `ModelRegistryReader` ([model-registry](model-registry.md)) | console operations, a durable repository, a Bedrock inventory |
@@ -30,6 +30,7 @@ Connection (platform configuration)                 Resource Binding (per initia
   initiatives     {travel-platform, ...}   <- which initiatives may be assigned it
   status          enabled | disabled
   health, last_validated_at, last_error (a code), secret_version, revision
+  validated_endpoint   fingerprint of the provider + settings last tested successfully
 ```
 
 * A **connection** says how to reach one external system. It holds no credential: `secret_ref`
@@ -37,6 +38,10 @@ Connection (platform configuration)                 Resource Binding (per initia
   connection's ID. An ARN, another environment's name or another type's name is refused
   (`invalid_secret_ref`), so a stored connection can never be pointed at a secret it was not
   made for.
+* A connection is **used only at the endpoint that was tested**. `validated_endpoint` is set by
+  a successful `connection.test` (or `connection.rotate`). A new connection, and one whose
+  settings changed, reports `validation_required: true` and every use of it is refused
+  (`connection_unvalidated`) until it is tested again.
 * An **assignment** is a Resource Binding whose `connection_alias` is the connection's ID. It
   can only be written for a slot the initiative's active profile declares (a repository, the
   Jira integration, a knowledge source), for a connection offered to that initiative, with a
@@ -57,9 +62,34 @@ adapter behind an existing or new governed service and Gateway target. qTest
 (`ConnectionKind.TEST_MANAGEMENT`) and further database MCP servers fit this shape; neither is
 implemented.
 
-Connection URLs must be `https`, a DNS name (no IP literal, no credentials, query or fragment,
-port 443 only, no `.local`/`.internal`), and inside `AIDLC_DEPLOY_CONNECTION_HOSTS` when that
-is set.
+### Where a credential may be sent
+
+Four things must agree before a credential leaves the platform, and an administrator who can
+edit a connection controls only the first:
+
+1. **The connection's URL**: `https`, a DNS name (no IP literal, credentials, query, fragment
+   or `.`/`..` path segment), port 443, no `.local`/`.internal`.
+2. **The provider's hosts**: GitHub `api.github.com`, GitLab `gitlab.com`, Bitbucket
+   `api.bitbucket.org`, Jira `<tenant>.atlassian.net`, ServiceNow `<tenant>.service-now.com`.
+   Any other host (a self-hosted instance) must be listed in `AIDLC_DEPLOY_CONNECTION_HOSTS`.
+   Nothing is allowed by default, and the stored URL is checked again on every use, so
+   withdrawing an approval takes effect without editing connections.
+3. **The secret's own `allowed_hosts`**: whoever writes the secret lists the exact hosts it may
+   be sent to. A secret without the list is never sent (`secret_endpoint_unbound`); a
+   connection pointing anywhere else is refused (`endpoint_not_approved`). Re-pointing a
+   connection therefore cannot forward its existing credential: the secret must be rewritten
+   to name the new host, by someone with access to the secret store.
+4. **A successful test of exactly that endpoint** (`validated_endpoint`, above).
+
+At the socket (`adapters/connections/client.py`): the host is resolved once, every address in
+the answer must be public (no private, loopback, link-local, carrier-NAT or metadata address),
+and the connection is made to that checked address, so a second DNS answer cannot redirect it.
+TLS is verified against the host name. Redirects are never followed, no proxy or environment
+setting is honoured, and request paths are built from the base URL plus encoded segments.
+`tests/security/test_connection_egress.py` holds the regression tests.
+
+A knowledge (pgvector) connection has no URL: its host is part of the secret and it is reached
+only from inside the VPC.
 
 ## Operations
 
@@ -71,11 +101,12 @@ All on `POST /invocations`, like every console operation. "Platform admin" is a 
 | `platform.access` | anyone authenticated | `{platform_admin}` |
 | `connection.catalog` | either admin | providers, fields, `secret_ref_template`, credential help |
 | `connection.list` / `connection.get` | platform admin: all. Initiative admin (`initiative_id` required): only connections offered to that initiative, and only that initiative in `initiatives` | never a secret value |
-| `connection.create` / `connection.update` / `connection.set_status` | platform admin | `expected_revision`; `stale_connection` on conflict. Removing an initiative that still has assignments, or lowering access below an existing read/write assignment, is refused (`connection_in_use`). Disabling is always allowed and takes effect at once |
-| `connection.test` | either admin | reads the secret, calls the provider, records `health`, `last_validated_at`, `last_error` |
-| `connection.rotate` | platform admin | re-reads the secret past the cache, validates, records the new `secret_version` |
-| `connection.targets` | either admin | repositories, projects or tables the credential can see, for selection |
-| `connection.assignments` / `connection.assign` / `connection.unassign` | either admin, for their initiative | `expected_revision` on change; `stale_assignment` on conflict |
+| `platform.status` | either admin | what this deployment has wired (validation, Gateway and its targets, workspace Git, durable approvals, model inventory) and connection counts by status and health |
+| `connection.create` / `connection.update` / `connection.set_status` | platform admin | `expected_revision`; `stale_connection` on conflict. Creating reads no secret. Changing settings sets `validation_required`. Removing an initiative that still has assignments, or lowering access below an existing read/write assignment, is refused (`connection_in_use`). Disabling is always allowed and takes effect at once |
+| `connection.test` | either admin | asks the validation function to test the stored revision; records `health`, `last_validated_at`, `last_error`, `validated_endpoint`. `stale_connection` if the connection changed meanwhile; `503 validation_unavailable` if the function is not deployed or did not answer |
+| `connection.rotate` | platform admin | the same, re-reading the secret past the cache; records the new `secret_version` |
+| `connection.targets` | either admin | repositories, projects or tables the credential can see, with the `connection_id` and `connection_revision` they were read from |
+| `connection.assignments` / `connection.assign` / `connection.unassign` | either admin, for their initiative | `expected_revision` on change; `stale_assignment` on conflict. `connection_revision` (from `connection.targets`) refuses a target chosen from an earlier revision of the connection (`stale_connection`) |
 | `model.list` | either admin | registered deployments, eligible roles, options |
 | `model.available` | platform admin | what Bedrock offers in the deployment's region |
 | `model.register` / `model.update` / `model.set_enabled` | platform admin | a new deployment is registered disabled; `stale_model` on conflict |
@@ -96,17 +127,45 @@ codes, never settings values, secret names or provider messages.
 `last_error` is one of a fixed set of codes: `secret_not_found`, `secret_access_denied`,
 `secret_malformed`, `secret_missing_fields`, `secret_unavailable`, `credential_rejected`,
 `permission_denied`, `endpoint_not_found`, `endpoint_unreachable`, `endpoint_timeout`,
-`unexpected_response`, `rate_limited`, `probe_not_available`. A provider's response body, an
+`unexpected_response`, `rate_limited`, `probe_not_available`, `secret_endpoint_unbound`,
+`endpoint_not_approved`, `secret_initiatives_not_allowed`. A provider's response body, an
 SDK message, a host name or a secret name never reaches the browser, the audit trail or a log.
+
+### Validation is a separate workload
+
+The control plane cannot read a connection secret in any configuration mode: its role has no
+Secrets Manager permission and it builds no such client. `connection.test`, `.rotate` and
+`.targets` invoke a validation function (`deployment/connection_validator.py`), passing only
+`{connection_id, expected_revision}`. The function reads the connection record itself, refuses
+if it is not at that revision, applies every rule under "Where a credential may be sent", and
+returns a result code, the secret's version ID and target names. It writes nothing.
+
+Two functions run that code. `validate-providers` reads Git, Jira and ServiceNow secrets and
+has internet egress but no database route. `validate-knowledge` reads knowledge secrets and is
+attached to the private subnets with a security group the database admits, with no internet
+route.
+
+**A result belongs to the revision it tested.** The control plane stores a result with a write
+conditional on that revision. If another administrator changed the connection while the check
+ran, the result is discarded (it is never re-applied to the newer record) and the caller gets
+`stale_connection`. A failed test leaves the previously validated endpoint as it was.
 
 ## Isolation
 
-* A connection's secret document lists `allowed_initiatives`. Creating or widening a connection
-  requires the secret to allow **every** initiative the connection is offered to; a tool call
-  resolves the secret for exactly the calling initiative.
+* A connection's secret document lists `allowed_initiatives`. A test fails
+  (`secret_initiatives_not_allowed`) unless the secret allows **every** initiative the
+  connection is offered to; a tool call resolves the secret for exactly the calling initiative.
 * At use (`ConnectionRuntime`), independently of the binding: the connection must exist, be the
-  binding's type, be enabled, be offered to the calling initiative, and be read/write for a
-  write. A binding left behind by an administrative mistake therefore cannot reach a connection
+  binding's type, be enabled, be offered to the calling initiative, be read/write for a
+  write, and be validated at its current endpoint. The record is read on every call, so
+  disabling a connection stops the next call even while its credential is cached.
+* **Knowledge retrieval is the same check.** With durable configuration the pgvector adapter
+  goes through `ConnectionRuntime` for both the semantic and the BM25 leg. A deployment whose
+  configuration is the seed has no connection records and keeps the secret's
+  `allowed_initiatives` as its gate. On the control plane's first start with durable
+  configuration, each stored knowledge binding whose alias has no connection gets one
+  (enabled, read-only, offered to the initiatives already bound to it); existing connections
+  are never changed, so a later disable is not undone by a restart. A binding left behind by an administrative mistake therefore cannot reach a connection
   its initiative was never offered.
 * A read binding refuses write resolution (`resource binding is read-only`) before any provider
   is called.
@@ -124,6 +183,12 @@ SDK message, a host name or a secret name never reaches the browser, the audit t
 on the revision the administrator saw. The seed file then only creates records that do not
 exist: what an administrator changed survives a restart and a redeployment. Only the control
 plane bootstraps; agent runtimes and Gateway targets read.
+
+`initiative.onboard` writes the initiative, its first configuration revision, its directory
+entry and the first administrator's membership in **one transaction**. Of concurrent requests
+exactly one succeeds; a failed write leaves nothing behind; repeating a request that already
+succeeded reports it as done without writing; and a request that differs in any way from what
+is stored, including the administrator, is refused with `initiative_exists`.
 
 With the default `seed`, configuration is read-only from the seed and these operations answer
 `503 <service>_not_configured`, as before.
@@ -170,19 +235,41 @@ Known adapter limits, chosen over guessing:
 * Jira supports email + API token (basic) only; OAuth and scoped tokens are not implemented.
 * ServiceNow `add_comment` returns a synthetic entry ID (the Table API returns no journal row).
 
-## Not wired yet
+### Approvals
 
-* **Gateway infrastructure.** The target entry point, transport and configuration exist and are
-  tested offline; Terraform does not yet create the three target functions or pass the Gateway's
-  URL and IDs to the agent runtimes. See the setup guide for the exact resources.
-* **Approvals at the Gateway targets.** The approval store is process-local, so an operation
-  whose tool policy requires approval is denied at the target rather than run.
+Tool policy still decides `allow`, `deny` or `require_approval`. Approvals are durable in the
+operational table (`adapters/approval/dynamodb.py`), so the record a reviewer decides in the
+control plane (`approval.*`) is the one a target function checks: an approval-gated operation
+runs only when the stored record named by the invocation is approved for exactly that
+principal, initiative, operation and target. A runtime naming an approval grants nothing.
+
+### Workspace clone
+
+With durable configuration, a workspace is cloned from the provider its binding's connection
+names (`adapters/local_workspace/provider_source.py`), after the same `ConnectionRuntime`
+checks. Git receives the credential from a per-clone helper that is removed afterwards; it is
+never in the URL, the arguments, the environment or `.git/config`. The clone is shallow, over
+HTTPS only, with redirects, hooks and submodules off and pushing disabled. The capability's
+role must be able to read `git-repository` secrets (`agent_secret_types`), and the secret's
+`allowed_hosts` must include the Git host (`github.com`, `bitbucket.org`), which differs from
+the API host.
+
+## Remaining limitations
+
+* **Requesting an approval.** Approvals are enforced and reviewable, and an agent names the
+  newest approved approval linked to its task, but no deployed operation creates the approval
+  request for an enterprise tool call yet. Until one does, an approval-gated tool is denied.
 * **Tool policy administration.** Tool policies come from the seed (`tool_policies`); with none,
   every enterprise tool is unavailable regardless of what is connected.
-* **Workspace clone.** `GitSourceNotConnected` still stands in for the workspace Git source.
-* **pgvector validation from the control plane** needs a network path to the database, which
-  the control-plane function does not have; it reports `endpoint_unreachable` there.
-* **Live validation** of every adapter against a real tenant: see the setup guide.
+* **Human identity.** A principal counts as a person when the deployment's identity provider
+  issued the token. The OIDC client must not have a client-credentials grant.
+* **Workspace clone.** Runs up to 60 seconds (the process runner's cap) at depth 1. While a
+  clone runs, its credential helper is readable by other processes of the same OS user. A
+  Bitbucket 403 is reported as a failed clone, not a rejected credential.
+* **Deployment status** reports what is configured, not that a provider is reachable; that is
+  what `connection.test` is for.
+* **Live validation** of every adapter, the Gateway stack and the clone path against real
+  tenants: see the setup guide.
 
 Model escalation and conversational orchestration gaps are analysed separately in
 [model-escalation-gaps](model-escalation-gaps.md).
@@ -195,5 +282,9 @@ Model escalation and conversational orchestration gaps are analysed separately i
 | `tests/test_console_models.py` | model configuration and the Bedrock inventory |
 | `tests/test_configuration_dynamodb.py` | durable initiative, membership, platform-admin and model repositories |
 | `tests/contracts/test_live_provider_contracts.py` | the five adapters and probes against recorded-shape fixtures; no socket is opened |
-| `tests/test_deployment_connections.py` | the deployed composition: bootstrap, durable configuration across cold starts, a tool call through the Gateway target, the MCP transport |
+| `tests/test_deployment_connections.py` | the deployed composition: bootstrap, validation through the validation functions with a control plane that has no secret store, durable configuration across cold starts, a tool call and an approval-gated call through the Gateway target, the MCP transport |
+| `tests/security/test_connection_egress.py` | credentials cannot be redirected: endpoint edits, host rules, DNS answers, redirects, proxies, paths |
+| `tests/test_onboarding_durable.py` | onboarding against DynamoDB: one transaction, concurrency, partial failure, recovery |
+| `tests/test_hybrid_retrieval.py` | a disabled, unassigned or unvalidated knowledge connection stops semantic and BM25 retrieval with the secret cached |
+| `tests/test_approval_dynamodb.py`, `tests/test_provider_git_source.py` | the durable approval store; the provider clone |
 | `tests/test_fullstack_world.py` | the composed stack the UI's browser suite runs against |

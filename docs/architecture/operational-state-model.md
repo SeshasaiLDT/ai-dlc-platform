@@ -164,7 +164,7 @@ backup story covers both. Platform items use the `PLATFORM#` prefix and never ca
 | --- | --- | --- | --- |
 | Initiative (current) | `INIT#i#CONFIG` | `META` | `revision` equals the expected revision |
 | Initiative configuration revision | `INIT#i#CONFIG` | `REV#<revision:012d>` | must not exist (immutable) |
-| Initiative directory entry | `PLATFORM#INITIATIVES` | `INIT#i` | written with the initiative, in one transaction |
+| Initiative directory entry | `PLATFORM#INITIATIVES` | `INIT#i` | written with the initiative, in one transaction; onboarding adds the first administrator's membership items to the same transaction |
 | Membership | `INIT#i#MEMBERS` | `MEMBER#<principal>` | `version` equals the expected version, or absent |
 | Membership by principal | `PLATFORM#PRINCIPAL#<principal>` | `MEMBERSHIP#i` | written with the membership, in one transaction |
 | Platform administrator | `PLATFORM#ADMINS` | `ADMIN#<principal>` | bootstrap subjects are configuration, not items |
@@ -173,6 +173,9 @@ backup story covers both. Platform items use the `PLATFORM#` prefix and never ca
 | Binding guard | `PLATFORM#BINDINGS` | `GUARD` | `version` equals the version read before validating isolation |
 | Model deployment | `PLATFORM#MODELS` | `MODEL#<deployment_id>` | `revision`, in a transaction with its audit item |
 | Model registry audit event | `PLATFORM#MODELAUDIT` | `<timestamp>#<deployment_id>#<revision:012d>` | must not exist |
+| Tool approval (current, versions, events) | `INIT#i#TOOLAPPROVAL#<approval>` | `META`, `VER#<version:012d>`, `EVT#<version:012d>` | a decision requires the current version and `pending` status; versions and events must not exist |
+| Pending tool approvals | `INIT#i#TOOLAPPROVALPENDING` | `APPROVAL#<approval>` | deleted in the decision's transaction |
+| Tool approval pointers (by ID, request key, principal) | `PLATFORM#TOOLAPPROVAL#...`, `PLATFORM#TOOLAPPROVALKEY#<sha256>`, `PLATFORM#PRINCIPAL#<principal>#TOOLAPPROVALS` | `META`, `REQUESTED#`/`DECIDED#<approval>` | pointers only: no approval content outside the initiative's partition |
 
 Resource Bindings share one partition on purpose: the cross-initiative isolation rules are
 checked against one consistent read, and the guard item makes "validate, then write" atomic

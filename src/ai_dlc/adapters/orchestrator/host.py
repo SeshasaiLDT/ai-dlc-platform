@@ -80,6 +80,7 @@ class Dependencies:
     connections: object | None = None
     models: object | None = None
     platform_audit: object | None = None
+    status: object | None = None
     # Optional Tracer: one `api.request` span per authenticated invocation.
     tracer: object | None = None
 

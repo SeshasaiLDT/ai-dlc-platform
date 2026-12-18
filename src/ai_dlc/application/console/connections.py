@@ -55,8 +55,13 @@ from ai_dlc.application.connections.models import (
     ConnectionHealth,
     ConnectionStatus,
 )
-from ai_dlc.application.connections.ports import ProbeFailure
-from ai_dlc.application.connections.runtime import endpoint_of, has_required_fields
+from ai_dlc.application.connections.validation import (
+    CheckResult,
+    CheckUnavailable,
+    ConnectionChecker,
+    NoConnectionChecker,
+    StaleCheck,
+)
 from ai_dlc.application.planning.models import Identifier
 from ai_dlc.application.resource_bindings import (
     GitRepositoryBinding,
@@ -79,14 +84,6 @@ from ai_dlc.application.resource_bindings.models import (
     KnowledgeIsolation,
     MetadataFilter,
     ResourceAccess,
-)
-from ai_dlc.application.secrets import (
-    ConnectionSecret,
-    CredentialRejected,
-    SecretAccessDeniedError,
-    SecretError,
-    SecretMalformedError,
-    SecretNotFoundError,
 )
 from ai_dlc.domain.identity import AdminPermission, Principal
 from ai_dlc.domain.initiative import InitiativeProfile
@@ -159,6 +156,8 @@ class AssignConnection(AssignmentScope):
     target: dict[str, str | None] = Field(default_factory=dict, max_length=8)
     # None creates the assignment; otherwise the revision the administrator saw.
     expected_revision: int | None = Field(default=None, ge=1, strict=True)
+    # The connection revision the chosen target was discovered from (``connection.targets``).
+    connection_revision: int | None = Field(default=None, ge=1, strict=True)
 
 
 class UnassignConnection(AssignmentScope):
@@ -215,6 +214,9 @@ class ConnectionView(ContractModel):
     last_error: str | None
     secret_version: str | None
     secret_rotated_at: str | None
+    # True for a new connection and after its settings change: the platform will not send
+    # the credential to this endpoint until a test of it succeeds.
+    validation_required: bool = False
     revision: int
     created_at: str
     updated_at: str
@@ -234,6 +236,8 @@ class TargetView(ContractModel):
 
 
 class TargetList(ContractModel):
+    connection_id: str
+    connection_revision: int
     items: tuple[TargetView, ...]
 
 
@@ -362,13 +366,16 @@ class ConnectionAdmin:
         *,
         environment: str,
         retrieval: RetrievalView | None = None,
-        probe_timeout_seconds: float = 10.0,
+        checker: ConnectionChecker | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._access, self._authorization, self._initiatives = access, authorization, initiatives
         self._connections, self._catalog, self._secrets = connections, catalog, secrets
         self._bindings, self._audit, self._environment = bindings, audit, environment
-        self._retrieval, self._timeout, self._clock = retrieval, probe_timeout_seconds, clock
+        self._retrieval, self._clock = retrieval, clock
+        # ``secrets`` is used only to derive the one valid secret name; this service never
+        # reads a secret. Live checks go through the checker.
+        self._checker = checker or NoConnectionChecker()
 
     # -- authorization ----------------------------------------------------------------------
 
@@ -504,6 +511,7 @@ class ConnectionAdmin:
             last_error=connection.last_error,
             secret_version=connection.secret_version,
             secret_rotated_at=_iso(connection.secret_rotated_at),
+            validation_required=connection.validation_required,
             revision=connection.revision,
             created_at=_iso(connection.created_at),
             updated_at=_iso(connection.updated_at),
@@ -689,6 +697,8 @@ class ConnectionAdmin:
             "access": updated.access.value,
             "initiatives": sorted(offered),
             "settings_changed": moved,
+            # The credential is not sent to a changed endpoint until it is tested again.
+            "validation_required": updated.validation_required,
             "from_revision": current.revision,
         }
         self._replace(change, "connection.update", current, updated, details)
@@ -719,98 +729,84 @@ class ConnectionAdmin:
 
     # -- validation and rotation --------------------------------------------------------------
 
-    def _secret(self, descriptor, connection: Connection, *, refresh: bool) -> ConnectionSecret:
-        return self._secrets.resolve_for(
-            descriptor.resource_type,
-            connection.connection_id,
-            initiatives=connection.initiatives,
-            refresh=refresh,
-        )
-
-    def _check(self, connection: Connection, *, refresh: bool) -> tuple[str | None, str | None]:
-        """Run the provider's live check. Returns (error code or None, secret version read)."""
-        descriptor = self._catalog.find(connection.provider_id)
-        if descriptor is None or descriptor.resource_type is None:
-            return "probe_not_available", None
+    def _checked_revision(self, change, action: str, run) -> CheckResult:
+        """Run a live check. ``stale_connection`` if the connection moved before it started."""
         try:
-            secret = self._secret(descriptor, connection, refresh=refresh)
-        except SecretNotFoundError:
-            return "secret_not_found", None
-        except SecretAccessDeniedError:
-            return "secret_access_denied", None
-        except SecretMalformedError:
-            return "secret_malformed", None
-        except SecretError:
-            return "secret_unavailable", None
-        if not has_required_fields(secret, descriptor.secret_fields):
-            return "secret_missing_fields", secret.version_id
-        probe = self._catalog.probe(connection.provider_id)
-        if probe is None:
-            return "probe_not_available", secret.version_id
-        endpoint = endpoint_of(connection)
-        for attempt in (0, 1):
-            try:
-                probe.validate(endpoint, secret, timeout=self._timeout)
-                return None, secret.version_id
-            except CredentialRejected:
-                if attempt:
-                    return "credential_rejected", secret.version_id
-                # The cached credential may predate a rotation: read once more, then decide.
-                try:
-                    fresh = self._secret(descriptor, connection, refresh=True)
-                except SecretError:
-                    return "secret_unavailable", secret.version_id
-                if fresh.version_id == secret.version_id:
-                    return "credential_rejected", secret.version_id
-                secret = fresh
-            except ProbeFailure as failure:
-                code = failure.code if failure.code in ERROR_CODES else "unexpected_response"
-                return code, secret.version_id
-            except Exception:  # noqa: BLE001 - a probe's text never leaves this method
-                return "unexpected_response", secret.version_id
-        return "credential_rejected", secret.version_id
+            return run()
+        except StaleCheck:
+            self._outcome(change, action, "failure", {}, "stale_connection")
+            raise ConsoleError("stale_connection") from None
+        except CheckUnavailable as unavailable:
+            code = unavailable.code if unavailable.code.startswith("connection_") else None
+            self._outcome(change, action, "unknown", {}, code or "validation_unavailable")
+            raise ConsoleError(code or "validation_unavailable") from None
+        except Exception:
+            self._outcome(change, action, "unknown", {}, "validation_unavailable")
+            raise ConsoleError("validation_unavailable") from None
 
-    def _record_check(self, connection: Connection, error: str | None, version: str | None):
-        now = self._clock().astimezone(UTC)
-        for _ in range(2):
-            rotated = version is not None and connection.secret_version not in (None, version)
-            updated = connection.model_copy(
-                update={
-                    "health": ConnectionHealth.HEALTHY
-                    if error is None
-                    else ConnectionHealth.UNHEALTHY,
-                    "last_validated_at": now,
-                    "last_error": error,
-                    "secret_version": version or connection.secret_version,
-                    "secret_rotated_at": now if rotated else connection.secret_rotated_at,
-                    "revision": connection.revision + 1,
-                    "updated_at": now,
-                }
-            )
-            try:
-                self._connections.replace(updated, expected_revision=connection.revision)
-                return updated, rotated
-            except ConnectionConflict:
-                # Edited meanwhile: the result still describes the connection, so apply it to
-                # the current record once.
-                connection = self._find(connection.connection_id)
-            except Exception:
-                raise ConsoleError("connection_storage_failed") from None
-        raise ConsoleError("stale_connection")
+    def _record_check(self, change, action: str, connection: Connection, result: CheckResult):
+        """Store a result on exactly the revision and endpoint it was obtained from.
+
+        The write is conditional on that revision. If another administrator changed the
+        connection while the check ran, the result describes something that no longer exists:
+        it is discarded, never applied to the newer record, and the caller is told to reload.
+        """
+        if (
+            result.connection_id != connection.connection_id
+            or result.revision != connection.revision
+            or result.endpoint != connection.endpoint
+            or (result.error is not None and result.error not in ERROR_CODES)
+        ):
+            self._outcome(change, action, "failure", {}, "stale_connection")
+            raise ConsoleError("stale_connection")
+        now, version, error = self._clock().astimezone(UTC), result.secret_version, result.error
+        rotated = version is not None and connection.secret_version not in (None, version)
+        updated = connection.model_copy(
+            update={
+                "health": ConnectionHealth.HEALTHY if error is None else ConnectionHealth.UNHEALTHY,
+                "last_validated_at": now,
+                "last_error": error,
+                # Only a success approves the endpoint for use; a failure leaves the previous
+                # approval (of a possibly different endpoint) as it was.
+                "validated_endpoint": result.endpoint
+                if error is None
+                else connection.validated_endpoint,
+                "secret_version": version or connection.secret_version,
+                "secret_rotated_at": now if rotated else connection.secret_rotated_at,
+                "revision": connection.revision + 1,
+                "updated_at": now,
+            }
+        )
+        try:
+            self._connections.replace(updated, expected_revision=connection.revision)
+        except ConnectionConflict:
+            self._outcome(change, action, "failure", {}, "stale_connection")
+            raise ConsoleError("stale_connection") from None
+        except Exception:
+            self._outcome(change, action, "unknown", {}, "storage")
+            raise ConsoleError("connection_storage_failed") from None
+        return updated, rotated
 
     def test(self, request: ConnectionRef, principal: Principal) -> ConnectionView:
         """A failed check is a result, not an error: it is returned as ``unhealthy``."""
         caller = self._caller(principal, request.initiative_id)
         connection = self._visible(caller, self._find(request.connection_id))
-        error, version = self._check(connection, refresh=False)
-        updated, _ = self._record_check(connection, error, version)
         change = self._change(caller, "connection", connection.connection_id, None)
+        failed = "connection.validation_failed"
+        result = self._checked_revision(
+            change,
+            failed,
+            lambda: self._checker.validate(
+                connection.connection_id, expected_revision=connection.revision
+            ),
+        )
+        updated, _ = self._record_check(change, failed, connection, result)
         recorded = self._outcome(
             change,
             "connection.validated",
-            "success" if error is None else "failure",
-            {"health": updated.health.value},
-            error,
+            "success" if result.error is None else "failure",
+            {"health": updated.health.value, "revision": connection.revision},
+            result.error,
         )
         return self._view(caller, updated, audit_recorded=recorded)
 
@@ -820,14 +816,21 @@ class ConnectionAdmin:
         connection = self._find(request.connection_id)
         change = self._change(caller, "connection", connection.connection_id, None)
         self._intend(change, "connection.rotation_requested", {})
-        error, version = self._check(connection, refresh=True)
-        updated, rotated = self._record_check(connection, error, version)
+        failed = "connection.rotation_failed"
+        result = self._checked_revision(
+            change,
+            failed,
+            lambda: self._checker.validate(
+                connection.connection_id, expected_revision=connection.revision, refresh=True
+            ),
+        )
+        updated, rotated = self._record_check(change, failed, connection, result)
         recorded = self._outcome(
             change,
             "connection.rotated",
-            "success" if error is None else "failure",
+            "success" if result.error is None else "failure",
             {"version_changed": rotated, "health": updated.health.value},
-            error,
+            result.error,
         )
         return self._view(caller, updated, audit_recorded=recorded)
 
@@ -836,27 +839,31 @@ class ConnectionAdmin:
         connection = self._visible(caller, self._find(request.connection_id))
         if connection.status is not ConnectionStatus.ENABLED:
             raise ConsoleError("connection_disabled")
-        descriptor = self._descriptor(connection.provider_id)
-        probe = self._catalog.probe(connection.provider_id)
-        if probe is None or descriptor.resource_type is None:
+        if self._descriptor(connection.provider_id).resource_type is None:
             raise ConsoleError("connection_test_failed")
         try:
-            secret = self._secret(descriptor, connection, refresh=False)
-            if not has_required_fields(secret, descriptor.secret_fields):
-                raise ConsoleError("connection_test_failed")
-            found = probe.discover(
-                endpoint_of(connection),
-                secret,
+            result = self._checker.discover(
+                connection.connection_id,
+                expected_revision=connection.revision,
                 query=request.query,
                 limit=50,
-                timeout=self._timeout,
             )
-        except ConsoleError:
-            raise
+        except StaleCheck:
+            raise ConsoleError("stale_connection") from None
+        except CheckUnavailable as unavailable:
+            if unavailable.code.startswith("connection_"):
+                raise ConsoleError(unavailable.code) from None
+            raise ConsoleError("validation_unavailable") from None
         except Exception:
+            raise ConsoleError("validation_unavailable") from None
+        if result.error is not None or result.revision != connection.revision:
             # Why it failed is what ``connection.test`` records; nothing of it is echoed here.
-            raise ConsoleError("connection_test_failed") from None
+            raise ConsoleError("connection_test_failed")
         return TargetList(
+            # The connection and revision these targets were read from: an assignment that
+            # names them is refused if the connection has changed since.
+            connection_id=connection.connection_id,
+            connection_revision=connection.revision,
             items=tuple(
                 TargetView(
                     id=str(item.id)[:200],
@@ -867,8 +874,8 @@ class ConnectionAdmin:
                     },
                     writable=item.writable,
                 )
-                for item in found[:50]
-            )
+                for item in result.targets[:50]
+            ),
         )
 
     # -- assignments ----------------------------------------------------------------------------
@@ -972,6 +979,9 @@ class ConnectionAdmin:
         )
         if slot is None:
             raise ConsoleError("unknown_resource")
+        if request.connection_revision not in (None, connection.revision):
+            # The targets the administrator chose from were read from an earlier revision.
+            raise ConsoleError("stale_connection")
         if request.access is AccessMode.READ_WRITE:
             if connection.access is not AccessMode.READ_WRITE:
                 raise ConsoleError("connection_read_only")

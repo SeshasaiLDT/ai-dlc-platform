@@ -59,16 +59,31 @@ class ProviderDescriptor:
     target_kind: Literal["repository", "project", "scope", "table"] = "repository"
     git_provider: GitProvider | None = None
     credential_help: str = ""
+    # Where this provider's own service lives: exact hosts, or ".suffix" for its tenant
+    # domains. A URL elsewhere (a self-hosted instance) needs the deployment's approval.
+    hosts: tuple[str, ...] = ()
 
 
-def _host_allowed(host: str, allowed: tuple[str, ...]) -> bool:
-    if not allowed:
-        return True
-    return any(host == item or host.endswith("." + item) for item in allowed)
+def _host_allowed(host: str, approved: tuple[str, ...], provider: tuple[str, ...]) -> bool:
+    """The provider's own hosts, or a host (or subdomain of one) this deployment approved.
+
+    Nothing is allowed by default: an unlisted host is refused, so a connection cannot be
+    pointed at an arbitrary HTTPS server.
+    """
+    for item in provider:
+        if item.startswith("."):
+            # A tenant domain: exactly one label in front of the suffix.
+            if host.endswith(item) and "." not in host[: -len(item)] and host != item[1:]:
+                return True
+        elif host == item:
+            return True
+    return any(host == item or host.endswith("." + item) for item in approved)
 
 
-def validate_url(value: str, *, allowed_hosts: tuple[str, ...] = ()) -> str:
-    """HTTPS, a public-looking DNS name, no credential, query or fragment. Returns it normalised."""
+def validate_url(
+    value: str, *, allowed_hosts: tuple[str, ...] = (), provider_hosts: tuple[str, ...] = ()
+) -> str:
+    """HTTPS, an approved DNS name, no credential, query or fragment. Returns it normalised."""
     parts = urlsplit(value)
     host = (parts.hostname or "").lower()
     if (
@@ -82,7 +97,7 @@ def validate_url(value: str, *, allowed_hosts: tuple[str, ...] = ()) -> str:
         or re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", host)
         is None
         or host.endswith((".local", ".internal", ".localhost"))
-        or not _host_allowed(host, allowed_hosts)
+        or not _host_allowed(host, allowed_hosts, provider_hosts)
     ):
         raise ValueError("unapproved url")
     try:
@@ -98,7 +113,9 @@ def validate_url(value: str, *, allowed_hosts: tuple[str, ...] = ()) -> str:
     if port not in (None, 443):
         raise ValueError("unapproved url")
     path = parts.path.rstrip("/")
-    if re.fullmatch(r"(/[A-Za-z0-9._~-]+)*", path) is None:
+    if re.fullmatch(r"(/[A-Za-z0-9._~-]+)*", path) is None or any(
+        segment in (".", "..") for segment in path.split("/")
+    ):
         raise ValueError("unapproved url")
     return f"https://{host}{path}"
 
@@ -160,7 +177,9 @@ class ConnectionCatalog:
                 raise InvalidSettings(spec.name)
             if spec.kind == "url":
                 try:
-                    value = validate_url(value, allowed_hosts=self._allowed_hosts)
+                    value = validate_url(
+                        value, allowed_hosts=self._allowed_hosts, provider_hosts=descriptor.hosts
+                    )
                 except ValueError:
                     raise InvalidSettings(spec.name) from None
             elif re.fullmatch(spec.pattern, value) is None:
@@ -173,6 +192,7 @@ _URL = "The HTTPS address of the provider's API. No credentials, query string or
 
 GITHUB = ProviderDescriptor(
     provider_id="github",
+    hosts=("api.github.com",),
     label="GitHub",
     kind=ConnectionKind.SOURCE_CONTROL,
     resource_type=ResourceType.GIT_REPOSITORY,
@@ -190,6 +210,7 @@ GITHUB = ProviderDescriptor(
 )
 GITLAB = ProviderDescriptor(
     provider_id="gitlab",
+    hosts=("gitlab.com",),
     label="GitLab",
     kind=ConnectionKind.SOURCE_CONTROL,
     resource_type=ResourceType.GIT_REPOSITORY,
@@ -211,6 +232,7 @@ GITLAB = ProviderDescriptor(
 )
 BITBUCKET = ProviderDescriptor(
     provider_id="bitbucket",
+    hosts=("api.bitbucket.org",),
     label="Bitbucket Cloud",
     kind=ConnectionKind.SOURCE_CONTROL,
     resource_type=ResourceType.GIT_REPOSITORY,
@@ -228,6 +250,7 @@ BITBUCKET = ProviderDescriptor(
 )
 JIRA = ProviderDescriptor(
     provider_id="jira",
+    hosts=(".atlassian.net",),
     label="Jira Cloud",
     kind=ConnectionKind.WORK_TRACKING,
     resource_type=ResourceType.JIRA,
@@ -244,6 +267,7 @@ JIRA = ProviderDescriptor(
 )
 SERVICENOW = ProviderDescriptor(
     provider_id="servicenow",
+    hosts=(".service-now.com",),
     label="ServiceNow",
     kind=ConnectionKind.SERVICE_MANAGEMENT,
     resource_type=ResourceType.SERVICENOW,

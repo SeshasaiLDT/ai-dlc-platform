@@ -80,6 +80,7 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "membership.set": ("administration", console_admin.SetMembership, "set_member"),
     # Connections and model configuration.
     "platform.access": ("access", console_access.PlatformAccessRequest, "platform"),
+    "platform.status": ("status", console_connections.Scope, "get"),
     "audit.platform": ("platform_audit", audit.ListPlatformAuditEvents, "list"),
     "connection.catalog": ("connections", console_connections.Scope, "catalog"),
     "connection.list": ("connections", console_connections.Scope, "list"),

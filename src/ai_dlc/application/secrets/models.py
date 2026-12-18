@@ -34,6 +34,11 @@ ALLOWED_FIELDS = frozenset(
 #: Written by RDS-managed secrets; descriptive only, dropped on read.
 _IGNORED = frozenset({"engine", "dbInstanceIdentifier", "dbClusterIdentifier"})
 _CONTROL = "allowed_initiatives"
+#: The hosts this credential may be sent to. Written by whoever writes the secret, so the
+#: destination of a credential is decided where the credential is, not in configuration an
+#: administrator can edit later.
+_HOSTS = "allowed_hosts"
+_HOST = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,13 +83,14 @@ class StoredSecret:
 class ConnectionSecret:
     """Opaque credential set. Read a field with ``reveal``; nothing else exposes a value."""
 
-    __slots__ = ("_fields", "version_id", "allowed_initiatives")
+    __slots__ = ("_fields", "version_id", "allowed_initiatives", "allowed_hosts")
 
     def __init__(
         self,
         fields: Mapping[str, str],
         version_id: str,
         allowed_initiatives: frozenset[str] | None = None,
+        allowed_hosts: frozenset[str] | None = None,
     ) -> None:
         if not fields or any(
             name not in ALLOWED_FIELDS or not isinstance(value, str) or not value
@@ -94,6 +100,7 @@ class ConnectionSecret:
         object.__setattr__(self, "_fields", MappingProxyType(dict(fields)))
         object.__setattr__(self, "version_id", version_id)
         object.__setattr__(self, "allowed_initiatives", allowed_initiatives)
+        object.__setattr__(self, "allowed_hosts", allowed_hosts)
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("ConnectionSecret is immutable")
@@ -124,7 +131,8 @@ class ConnectionSecret:
 
 
 def parse_secret(stored: StoredSecret) -> ConnectionSecret:
-    """A secret document is a flat JSON object of strings, plus optional ``allowed_initiatives``."""
+    """A flat JSON object of strings, plus the optional control lists ``allowed_initiatives``
+    and ``allowed_hosts``."""
     try:
         document = json.loads(stored.document)
     except (TypeError, ValueError):
@@ -138,10 +146,22 @@ def parse_secret(stored: StoredSecret) -> ConnectionSecret:
         or any(not isinstance(item, str) or fullmatch(_NAME, item) is None for item in allowed)
     ):
         raise SecretMalformedError
+    hosts = document.pop(_HOSTS, None)
+    if hosts is not None and (
+        not isinstance(hosts, list)
+        or not 1 <= len(hosts) <= 8
+        or any(not isinstance(item, str) or fullmatch(_HOST, item) is None for item in hosts)
+    ):
+        raise SecretMalformedError
     fields = {
         # RDS-managed secrets store the port as a number.
         name: str(value) if type(value) is int else value
         for name, value in document.items()
         if name not in _IGNORED
     }
-    return ConnectionSecret(fields, stored.version_id, frozenset(allowed) if allowed else None)
+    return ConnectionSecret(
+        fields,
+        stored.version_id,
+        frozenset(allowed) if allowed else None,
+        frozenset(hosts) if hosts else None,
+    )

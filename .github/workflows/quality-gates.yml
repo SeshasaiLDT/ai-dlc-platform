@@ -40,6 +40,8 @@ jobs:
           tests/test_console_connections.py tests/test_console_models.py
           tests/test_knowledge_ingestion.py tests/test_ingestion_store.py
           tests/test_cohere_query_embedder.py tests/test_hybrid_retrieval.py
+          tests/test_onboarding_durable.py tests/test_approval_dynamodb.py
+          tests/test_provider_git_source.py tests/test_console_administration.py
 
   # The knowledge store's SQL runs against a real server: the ingestion writer and its
   # schema, BM25 with its statistics and triggers, the read-only role, and hybrid retrieval

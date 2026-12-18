@@ -29,6 +29,12 @@ ERROR_CODES = frozenset(
         "secret_malformed",
         "secret_unavailable",
         "secret_missing_fields",
+        # The secret does not say which hosts it may be sent to.
+        "secret_endpoint_unbound",
+        # The connection's host is not one the secret may be sent to.
+        "endpoint_not_approved",
+        # The secret does not allow every initiative the connection is offered to.
+        "secret_initiatives_not_allowed",
         "credential_rejected",
         "permission_denied",
         "endpoint_not_found",
@@ -71,6 +77,18 @@ def _utc(value: datetime | None) -> datetime | None:
     return value
 
 
+def endpoint_fingerprint(provider_id: str, settings) -> str:
+    """Identifies where a connection points: its provider and every setting. Not a secret."""
+    import hashlib
+    import json
+
+    canonical = json.dumps(
+        [provider_id, sorted((str(k), str(v)) for k, v in dict(settings).items())],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 class Connection(ContractModel):
     connection_id: str = Field(pattern=ID_PATTERN, max_length=80)
     provider_id: str = Field(pattern=ID_PATTERN, max_length=40)
@@ -85,12 +103,24 @@ class Connection(ContractModel):
     health: ConnectionHealth = ConnectionHealth.UNKNOWN
     last_validated_at: datetime | None = None
     last_error: str | None = None
+    # Fingerprint of the endpoint the last successful validation ran against. The platform
+    # sends a credential only to a validated endpoint: a new connection, or one whose settings
+    # changed, is not used until it is tested again.
+    validated_endpoint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     # The secret version last read successfully, and when a different one was first seen.
     secret_version: str | None = Field(default=None, max_length=128)
     secret_rotated_at: datetime | None = None
     revision: int = Field(ge=1)
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def endpoint(self) -> str:
+        return endpoint_fingerprint(self.provider_id, self.settings)
+
+    @property
+    def validation_required(self) -> bool:
+        return self.validated_endpoint != self.endpoint
 
     @field_validator("last_error")
     @classmethod

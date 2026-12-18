@@ -87,30 +87,18 @@ data "aws_iam_policy_document" "control_plane" {
     resources = [local.function_arn]
   }
 
-  # Connection administration: validate a connection with its own secret.
+  # Connection administration: ask the validation functions. The control plane reads no
+  # connection secret itself; those functions (connections.tf) hold that permission.
   dynamic "statement" {
     for_each = local.durable_config ? [1] : []
 
     content {
-      sid       = "ConnectionSecrets"
-      actions   = ["secretsmanager:GetSecretValue"]
-      resources = ["arn:${local.partition}:secretsmanager:${var.region}:${var.account_id}:secret:${local.secret_path}/*"]
-    }
-  }
-
-  dynamic "statement" {
-    for_each = local.durable_config ? [1] : []
-
-    content {
-      sid       = "ConnectionSecretKey"
-      actions   = ["kms:Decrypt"]
-      resources = [aws_kms_key.data.arn]
-
-      condition {
-        test     = "StringEquals"
-        variable = "kms:ViaService"
-        values   = ["secretsmanager.${var.region}.amazonaws.com"]
-      }
+      sid     = "ConnectionValidation"
+      actions = ["lambda:InvokeFunction"]
+      resources = [
+        for name in values(local.validator_names) :
+        "arn:${local.partition}:lambda:${var.region}:${var.account_id}:function:${name}"
+      ]
     }
   }
 
@@ -164,6 +152,13 @@ resource "aws_lambda_function" "control_plane" {
       AIDLC_DEPLOY_CONFIGURATION_STORE = var.configuration_store
       AIDLC_DEPLOY_PLATFORM_ADMINS     = join(",", var.platform_admins)
       AIDLC_DEPLOY_CONNECTION_HOSTS    = join(",", var.connection_hosts)
+      # What the Admin portal's deployment status reports as wired.
+      AIDLC_DEPLOY_CONNECTION_VALIDATOR = local.connections_enabled ? local.validator_names["providers"] : ""
+      AIDLC_DEPLOY_KNOWLEDGE_VALIDATOR  = local.connections_enabled ? local.validator_names["knowledge"] : ""
+      AIDLC_DEPLOY_GATEWAY_URL          = local.gateway_url
+      AIDLC_DEPLOY_GATEWAY_ID           = local.gateway_id
+      AIDLC_DEPLOY_GATEWAY_TARGETS      = jsonencode(local.gateway_target_ids)
+      AIDLC_DEPLOY_INVOCATION_TABLE     = local.invocation_table
     }
   }
 

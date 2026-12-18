@@ -29,6 +29,7 @@ SECRET = f"aidlc/{ENVIRONMENT}/connections/git-repository/github-main"
 POLICIES = """
 tool_policies:
   - {initiative_id: travel-platform, tool: git, operation: read_repository, effect: allow}
+  - {initiative_id: travel-platform, tool: git, operation: list_branches, effect: require_approval}
 """
 DURABLE = {
     "AIDLC_DEPLOY_CONFIGURATION_STORE": "dynamodb",
@@ -66,6 +67,7 @@ class GitHub:
         name = {
             "/orgs/example-org": "org.json",
             "/orgs/example-org/repos": "org_repos.json",
+            "/repos/example-org/travel-api/branches": "branches.json",
         }.get(request.url.path, "repository.json")
         return httpx.Response(200, json=json.loads((FIXTURES / name).read_text()))
 
@@ -123,7 +125,13 @@ def world(tmp_path, github, monkeypatch):
 
     def seeded(*args, **kwargs):
         path = render(*args, **kwargs)
-        path.write_text(path.read_text() + POLICIES)
+        text = path.read_text().replace(
+            "  - role: reviewer\n    tool_permissions: [artifact.read]",
+            "  - role: reviewer\n    tool_permissions: [artifact.read]\n"
+            "    admin_permissions: [initiative.approval.manage]",
+        )
+        assert "initiative.approval.manage" in text
+        path.write_text(text + POLICIES)
         return path
 
     monkeypatch.setattr(deployment, "render_seed", seeded)
@@ -133,7 +141,14 @@ def world(tmp_path, github, monkeypatch):
         developer_permissions=("git.read",),
         http_clients=github.client,
     )
-    world.secrets.rotate(SECRET, {"token": TOKEN, "allowed_initiatives": [INITIATIVE]})
+    world.secrets.rotate(
+        SECRET,
+        {
+            "token": TOKEN,
+            "allowed_initiatives": [INITIATIVE],
+            "allowed_hosts": ["api.github.com"],
+        },
+    )
     return world
 
 
@@ -174,7 +189,11 @@ def test_only_the_bootstrapped_administrator_administers_the_platform(world):
         ("audit.platform", {}),
     ):
         assert world.call(operation, request, subject="dana")[0] == 403, operation
-    assert world.call("connection.list", {}, subject="root")[1]["items"] == []
+    # The only connection is the one migrated from the seed's knowledge binding.
+    listed = world.call("connection.list", {}, subject="root")[1]["items"]
+    assert [(item["connection_id"], item["provider_id"]) for item in listed] == [
+        ("shared-vector", "pgvector")
+    ]
 
 
 def test_a_connection_is_created_validated_against_the_provider_and_assigned(world, github):
@@ -211,7 +230,7 @@ def test_configuration_survives_a_cold_start_and_the_seed_never_overwrites_it(wo
     world.platform = rebuilt
     adapter = world.environment()
     listed = world.call("connection.list", {}, subject="root", adapter=adapter)[1]["items"]
-    assert [item["connection_id"] for item in listed] == ["github-main"]
+    assert [item["connection_id"] for item in listed] == ["github-main", "shared-vector"]
     assignments = world.call(
         "connection.assignments", {"initiative_id": INITIATIVE}, subject="root", adapter=adapter
     )[1]
@@ -323,6 +342,124 @@ def test_a_disabled_connection_stops_tool_calls_at_the_target(world, github, mon
     assert result["outcome"] != "success" and result.get("data") is None, result
     assert result["error"]["code"], result
     assert github.requests == []
+
+
+def test_an_approval_gated_tool_runs_only_with_a_durable_approval_checked_at_the_target(
+    world, github, monkeypatch
+):
+    """Tool policy says ``require_approval``. The target function, not the runtime, decides:
+    it reads the approval from the shared durable store a reviewer decided it in."""
+    from ai_dlc.application.tool_policy import GitOperation, GitTarget, ToolPolicyRequest
+    from ai_dlc.deployment.approvals import approval_repository, approval_service
+    from ai_dlc.domain.identity import InitiativeMembership, Role
+
+    connect(world)
+    runtime, context, loopback = gateway(world, github, monkeypatch)
+    platform = world.platform
+    dana = Principal("dana", "oidc")
+    call = ("git_remote_list_branches", {"repository_id": "travel-api"})
+
+    def invoke(approval_id=None):
+        selected = platform.contexts.resolve(
+            AuthenticatedRuntimeSelection(
+                dana, INITIATIVE, ENVIRONMENT, "trace-2", approval_id=approval_id
+            )
+        )
+        github.requests.clear()
+        return runtime.invoke(*call, context=selected)
+
+    # No approval, and an approval id that names nothing: denied before any provider call.
+    for named in (None, "no-such-approval"):
+        denied = invoke(named)
+        assert denied["outcome"] != "success" and github.requests == [], denied
+
+    # The control plane's side of the same store: requested, then decided by another person.
+    service = approval_service(platform, approval_repository(platform))
+    profile = platform.initiatives.get(INITIATIVE).profile
+    record = service.request_approval(
+        ToolPolicyRequest(dana, INITIATIVE, GitOperation.LIST_BRANCHES, GitTarget("travel-api")),
+        profile=profile,
+        request_key="task-7:list-branches",
+        initiative_revision=context.initiative_revision,
+    )
+    pending = invoke(record.approval_id)
+    assert pending["outcome"] != "success" and github.requests == [], pending
+
+    platform.memberships.put_membership(
+        InitiativeMembership("rita", INITIATIVE, (Role.REVIEWER,)), expected_version=None
+    )
+    service.approve(
+        record.approval_id,
+        Principal("rita", "oidc"),
+        profile=profile,
+        expected_version=record.version,
+    )
+    # A fresh target function (another execution environment) sees the decision.
+    runtime, _, _ = gateway(world, github, monkeypatch)
+    approved = invoke(record.approval_id)
+    assert approved["outcome"] == "success", approved
+    assert [request[:2] for request in github.requests] == [
+        ("GET", "/repos/example-org/travel-api/branches")
+    ]
+    # The approval is for that operation on that repository only.
+    github.requests.clear()
+    other = runtime.invoke(
+        "git_remote_list_branches",
+        {"repository_id": "another-repository"},
+        context=platform.contexts.resolve(
+            AuthenticatedRuntimeSelection(
+                dana, INITIATIVE, ENVIRONMENT, "trace-3", approval_id=record.approval_id
+            )
+        ),
+    )
+    assert other["outcome"] != "success" and github.requests == []
+    # A machine identity cannot decide an approval.
+    second = service.request_approval(
+        ToolPolicyRequest(dana, INITIATIVE, GitOperation.LIST_BRANCHES, GitTarget("travel-api")),
+        profile=profile,
+        request_key="task-8:list-branches",
+        initiative_revision=context.initiative_revision,
+    )
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        service.approve(
+            second.approval_id,
+            Principal("rita", "service-account"),
+            profile=profile,
+            expected_version=second.version,
+        )
+
+
+def test_a_target_function_reads_the_gateway_identifiers_from_its_parameter():
+    from ai_dlc.deployment.config import DeploymentConfigError
+    from ai_dlc.deployment.gateway_target import gateway_environment
+
+    stored = {
+        "gateway_url": "https://gw-1.gateway.test/mcp",
+        "gateway_id": "gw-1",
+        "gateway_targets": {"Jira": "t-1", "ServiceNow": "t-2", "RemoteGit": "t-3"},
+        "invocation_table": "invocations",
+    }
+    environ = {"AIDLC_DEPLOY_GATEWAY_PARAMETER": "/aidlc/staging/enterprise-gateway"}
+    asked = []
+
+    def get(name):
+        asked.append(name)
+        return json.dumps(stored)
+
+    merged = gateway_environment(environ, get)
+    assert asked == ["/aidlc/staging/enterprise-gateway"]
+    assert merged["AIDLC_DEPLOY_GATEWAY_ID"] == "gw-1"
+    assert json.loads(merged["AIDLC_DEPLOY_GATEWAY_TARGETS"]) == stored["gateway_targets"]
+    assert merged["AIDLC_DEPLOY_INVOCATION_TABLE"] == "invocations"
+    # No parameter named: the environment is used as it is and nothing is fetched.
+    assert gateway_environment({"X": "1"}, lambda name: 1 / 0) == {"X": "1"}
+    # Anything unexpected in the parameter is a configuration error naming only the setting.
+    for broken in ({**stored, "seed_uri": "s3://elsewhere"}, {"gateway_id": "gw-1"}, [], "x"):
+        with pytest.raises(DeploymentConfigError) as error:
+            gateway_environment(environ, lambda name, broken=broken: json.dumps(broken))
+        assert "elsewhere" not in str(error.value)
+    with pytest.raises(DeploymentConfigError):
+        gateway_environment(environ, lambda name: 1 / 0)
 
 
 # -- the MCP transport ---------------------------------------------------------------------

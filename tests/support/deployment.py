@@ -17,6 +17,7 @@ import io
 import json
 import re
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -25,16 +26,19 @@ from a2a.client import ClientConfig, ClientFactory
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from ai_dlc.adapters.connections.dynamodb import DynamoDbConnectionRepository
 from ai_dlc.adapters.dynamodb.local import LocalDynamoDbClient
 from ai_dlc.adapters.dynamodb.schema import table_definition
 from ai_dlc.adapters.knowledge import BedrockEmbedder, PgVectorSearch
 from ai_dlc.adapters.orchestrator.lambda_handler import LambdaAdapter
 from ai_dlc.adapters.s3.local import LocalS3Client
+from ai_dlc.adapters.secrets import SecretsManagerStore
 from ai_dlc.application.knowledge.models import ChunkMetadata
 from ai_dlc.application.resource_bindings import ResourceType
 from ai_dlc.composition.capability_agents import CapabilityHost, CapabilityHostConfig
 from ai_dlc.deployment.agents import build_agent_dependencies
 from ai_dlc.deployment.config import load_config
+from ai_dlc.deployment.connection_validator import build_validator
 from ai_dlc.deployment.control_plane import build_control_plane
 from ai_dlc.deployment.lambda_entry import DETACHED
 from ai_dlc.deployment.platform import AwsClients, build_platform
@@ -295,6 +299,29 @@ def render_seed(tmp_path: Path, subjects: dict[str, str], developer_permissions=
     return path
 
 
+class FakeLambda:
+    """Synchronous invocation of in-process handlers, with Lambda's response shape."""
+
+    def __init__(self, functions: dict) -> None:
+        self.functions, self.invocations, self.fail = functions, [], None
+
+    def invoke(self, *, FunctionName, InvocationType, Payload):  # noqa: N803
+        import io
+
+        event = json.loads(Payload)
+        self.invocations.append((FunctionName, event))
+        if self.fail == "throttle":
+            raise RuntimeError("TooManyRequestsException")
+        if self.fail == "crash":
+            return {
+                "StatusCode": 200,
+                "FunctionError": "Unhandled",
+                "Payload": io.BytesIO(b'{"errorMessage": "boom"}'),
+            }
+        body = json.dumps(self.functions[FunctionName](event)).encode()
+        return {"StatusCode": 200, "Payload": io.BytesIO(body)}
+
+
 class StagingWorld:
     def __init__(
         self,
@@ -353,6 +380,8 @@ class StagingWorld:
                 {c.value: f"https://{host}/" for c, host in hosts.items()}
             ),
             "AIDLC_DEPLOY_EMBEDDING_MODEL_ID": "embed-model.v2",
+            "AIDLC_DEPLOY_CONNECTION_VALIDATOR": "validator-providers",
+            "AIDLC_DEPLOY_KNOWLEDGE_VALIDATOR": "validator-knowledge",
             **(environ or {}),
         }
         self.config = load_config(self.environ)
@@ -396,26 +425,41 @@ class StagingWorld:
             self.hosts[capability] = host
             self.dispatch.add(host_name, host.app)
         self.health = {capability: "healthy" for capability in Capability}
-        self.http_clients = http_clients
+        # The two validation functions, each over its own scope, reached as the control
+        # plane reaches them in AWS: by name, through a Lambda client, as JSON.
+        self.validators = FakeLambda(
+            {
+                f"validator-{scope}": build_validator(
+                    scope=scope,
+                    connections=DynamoDbConnectionRepository(self.clients.dynamodb, TABLE),
+                    secret_store=SecretsManagerStore(self.secrets),
+                    environment=ENVIRONMENT,
+                    connection_hosts=self.config.connection_hosts,
+                    http_clients=http_clients,
+                    connect=lambda secret, timeout=10: self.postgres.connect(secret),
+                )
+                for scope in ("providers", "knowledge")
+            }
+        )
         self.app = build_control_plane(
-            self.platform,
-            client_factory=self.client,
-            probe=lambda c: self.health[c],
-            http_clients=http_clients,
-            connect=lambda secret, timeout=10: self.postgres.connect(secret),
+            self.control_platform, client_factory=self.client, probe=lambda c: self.health[c]
         )
         self.detached: list[dict] = []
         self._detach = detach
         self.adapter = self.environment(self.app)
 
+    @property
+    def control_platform(self):
+        """The platform as the control plane holds it: no secret store at all."""
+        return replace(
+            self.platform,
+            clients=replace(self.platform.clients, secretsmanager=None, lambda_=self.validators),
+        )
+
     def environment(self, app=None) -> LambdaAdapter:
         """Another Lambda execution environment: a cold start over the same durable state."""
         app = app or build_control_plane(
-            self.platform,
-            client_factory=self.client,
-            probe=lambda c: self.health[c],
-            http_clients=self.http_clients,
-            connect=lambda secret, timeout=10: self.postgres.connect(secret),
+            self.control_platform, client_factory=self.client, probe=lambda c: self.health[c]
         )
         return LambdaAdapter(
             app, detach=self.detached.append if self._detach else None, detached=DETACHED

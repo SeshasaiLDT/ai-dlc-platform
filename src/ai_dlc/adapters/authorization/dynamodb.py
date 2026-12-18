@@ -119,6 +119,16 @@ class DynamoDbMembershipRepository:
         ):
             raise MembershipVersionConflictError
         version = (expected_version or 0) + 1
+        try:
+            self._table.transact(self._operations(membership, expected_version))
+        except TransactionRejected as error:
+            if error.failed[:1] == (True,):
+                raise MembershipVersionConflictError from None
+            raise StoreUnavailable from None
+        return VersionedMembership(membership, version)
+
+    def _operations(self, membership: InitiativeMembership, expected_version: int | None):
+        version = (expected_version or 0) + 1
         shared = {
             "initiative_id": membership.initiative_id,
             "principal_id": membership.principal_id,
@@ -131,33 +141,29 @@ class DynamoDbMembershipRepository:
             if expected_version is None
             else (("exists", "pk"), ("eq", "version", expected_version))
         )
-        try:
-            self._table.transact(
-                [
-                    self._table.put_op(
-                        {
-                            "pk": keys.initiative_members_pk(membership.initiative_id),
-                            "sk": keys.member_sk(membership.principal_id),
-                            "entity": "membership",
-                            **shared,
-                        },
-                        *condition,
-                    ),
-                    self._table.put_op(
-                        {
-                            "pk": keys.principal_memberships_pk(membership.principal_id),
-                            "sk": keys.principal_membership_sk(membership.initiative_id),
-                            "entity": "principal_membership",
-                            **shared,
-                        }
-                    ),
-                ]
-            )
-        except TransactionRejected as error:
-            if error.failed[:1] == (True,):
-                raise MembershipVersionConflictError from None
-            raise StoreUnavailable from None
-        return VersionedMembership(membership, version)
+        return [
+            self._table.put_op(
+                {
+                    "pk": keys.initiative_members_pk(membership.initiative_id),
+                    "sk": keys.member_sk(membership.principal_id),
+                    "entity": "membership",
+                    **shared,
+                },
+                *condition,
+            ),
+            self._table.put_op(
+                {
+                    "pk": keys.principal_memberships_pk(membership.principal_id),
+                    "sk": keys.principal_membership_sk(membership.initiative_id),
+                    "entity": "principal_membership",
+                    **shared,
+                }
+            ),
+        ]
+
+    def creation_operations(self, membership: InitiativeMembership) -> list[dict]:
+        """The conditional writes of a first membership, for onboarding's single transaction."""
+        return self._operations(membership, None)
 
 
 class DynamoDbPlatformAdminRepository:

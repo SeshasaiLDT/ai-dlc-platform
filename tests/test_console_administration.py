@@ -261,7 +261,9 @@ def test_a_platform_administrator_onboards_an_initiative_and_its_first_administr
         "initiative.onboarding_requested",
         "initiative.onboarded",
     }
-    assert code(admin.onboard, gamma(world), ROOT) == "initiative_exists"
+    assert code(admin.onboard, gamma(world, administrator_id="someone-else"), ROOT) == (
+        "initiative_exists"
+    )
 
 
 def test_onboarding_is_refused_to_everyone_else_and_never_replaces_an_initiative(world):
@@ -287,12 +289,15 @@ def test_onboarding_is_refused_to_everyone_else_and_never_replaces_an_initiative
     assert world.audit_actions("initiative", "gamma", None) == []
 
 
-def test_an_onboarding_that_lost_its_administrator_is_finished_by_repeating_it(world):
+def test_repeating_a_completed_onboarding_succeeds_without_writing_anything(world):
     admin = world.services.administration
-    put = world.memberships.put_membership
-    world.memberships.put_membership = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
-    assert code(admin.onboard, gamma(world), ROOT) == "membership_storage_failed"
-    world.memberships.put_membership = put
-    assert world.initiatives.get("gamma").current_revision == 1
     assert admin.onboard(gamma(world), ROOT).created is True
-    assert code(admin.onboard, gamma(world), ROOT) == "initiative_exists"
+    before = world.audit_actions("initiative", "gamma", None)
+    again = admin.onboard(gamma(world), ROOT)
+    assert (again.created, again.revision, again.administrator_id) == (True, 1, "gamma-admin")
+    assert world.audit_actions("initiative", "gamma", None) == before
+    # Anything different is not a repeat: it is refused and nothing changes.
+    assert code(admin.onboard, gamma(world, administrator_id="mallory"), ROOT) == (
+        "initiative_exists"
+    )
+    assert world.memberships.find_membership("mallory", "gamma") is None

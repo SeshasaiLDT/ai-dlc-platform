@@ -45,6 +45,24 @@ output "control_plane_function" {
   value = local.control_plane_enabled ? local.function_name : null
 }
 
+output "connection_functions" {
+  description = "The functions that hold provider credentials: validators and Gateway targets."
+  value = {
+    validators      = { for scope, function in aws_lambda_function.validator : scope => function.function_name }
+    gateway_targets = { for target, function in aws_lambda_function.gateway_target : target => function.function_name }
+  }
+}
+
+output "enterprise_gateway" {
+  description = "The enterprise tool Gateway, when enterprise_tools_enabled."
+  value = local.tools_enabled ? {
+    url              = local.gateway_url
+    id               = local.gateway_id
+    targets          = local.gateway_target_ids
+    invocation_table = local.invocation_table
+  } : null
+}
+
 output "agent_runtimes" {
   description = "Capability -> AgentCore runtime ID and deployed version."
   value = {

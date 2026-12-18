@@ -1255,3 +1255,123 @@ def test_mandatory_filters_beyond_the_source_move_every_statistic_into_the_filte
 def test_a_lexical_statement_without_a_plain_relation_and_a_full_scope_is_never_built(changes):
     with pytest.raises(ValueError):
         build_lexical_statement(replace(query(), **changes), "profile")
+
+
+# -- a knowledge store is a connection: its status is enforced before every query ---------------
+
+
+def knowledge_runtime(store, **overrides):
+    from datetime import UTC, datetime
+
+    from ai_dlc.adapters.connections.in_memory import InMemoryConnectionRepository
+    from ai_dlc.application.connections.catalog import default_catalog
+    from ai_dlc.application.connections.models import Connection, endpoint_fingerprint
+    from ai_dlc.application.connections.runtime import ConnectionRuntime
+
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    values = dict(
+        connection_id="shared-vector",
+        provider_id="pgvector",
+        display_name="Shared vectors",
+        secret_ref="aidlc/dev/connections/knowledge/shared-vector",
+        initiatives=frozenset({INITIATIVE}),
+        validated_endpoint=endpoint_fingerprint("pgvector", {}),
+        revision=1,
+        created_at=now,
+        updated_at=now,
+    )
+    values.update(overrides)
+    repository = InMemoryConnectionRepository()
+    repository.insert(Connection(**values))
+    return repository, ConnectionRuntime(repository, store.secrets, default_catalog())
+
+
+def change(repository, **update):
+    current = repository.find("shared-vector")
+    repository.replace(
+        current.model_copy(update={**update, "revision": current.revision + 1}),
+        expected_revision=current.revision,
+    )
+
+
+@pytest.mark.parametrize("leg", ["semantic", "lexical"])
+def test_disabling_a_knowledge_connection_stops_the_next_query_with_the_secret_cached(leg):
+    from ai_dlc.application.connections.models import ConnectionStatus
+    from ai_dlc.application.connections.runtime import ConnectionUnavailable
+
+    now = [0.0]
+    store, driver = SlowSecrets(now), Connections(now)
+    repository, runtime = knowledge_runtime(store)
+    search = PgVectorSearch(store.secrets, Embedding(), driver.connect, runtime=runtime)
+    run = getattr(search, leg)
+    run([query()])
+    assert (store.reads, driver.opened) == (1, 1)  # the credential is now cached for hours
+
+    change(repository, status=ConnectionStatus.DISABLED)
+    with pytest.raises(ConnectionUnavailable) as refused:
+        run([query()])
+    assert refused.value.code == "connection_disabled"
+    # Refused on the connection record: no secret read, no socket, no statement.
+    assert (store.reads, driver.attempts, driver.opened) == (1, 1, 1)
+
+    change(repository, status=ConnectionStatus.ENABLED)
+    run([query()])
+    assert (store.reads, driver.opened) == (1, 2)  # enabled again: the cached secret serves
+
+
+@pytest.mark.parametrize("leg", ["semantic", "lexical"])
+@pytest.mark.parametrize(
+    ("update", "code"),
+    [
+        ({"initiatives": frozenset({"another-initiative"})}, "connection_not_assigned"),
+        ({"initiatives": frozenset()}, "connection_not_assigned"),
+        ({"validated_endpoint": None}, "connection_unvalidated"),
+        ({"provider_id": "github", "settings": {"owner": "acme"}}, "connection_type_mismatch"),
+    ],
+)
+def test_a_knowledge_query_needs_an_assigned_validated_knowledge_connection(leg, update, code):
+    from ai_dlc.application.connections.runtime import ConnectionUnavailable
+
+    now = [0.0]
+    store, driver = SlowSecrets(now), Connections(now)
+    repository, runtime = knowledge_runtime(store)
+    search = PgVectorSearch(store.secrets, Embedding(), driver.connect, runtime=runtime)
+    getattr(search, leg)([query()])  # warm the cache
+    change(repository, **update)
+    with pytest.raises(ConnectionUnavailable) as refused:
+        getattr(search, leg)([query()])
+    assert refused.value.code == code
+    assert (store.reads, driver.attempts) == (1, 1)
+
+
+@pytest.mark.parametrize("leg", ["semantic", "lexical"])
+def test_a_knowledge_alias_with_no_connection_record_is_refused(leg):
+    from ai_dlc.adapters.connections.in_memory import InMemoryConnectionRepository
+    from ai_dlc.application.connections.catalog import default_catalog
+    from ai_dlc.application.connections.runtime import ConnectionRuntime, ConnectionUnavailable
+
+    now = [0.0]
+    store, driver = SlowSecrets(now), Connections(now)
+    runtime = ConnectionRuntime(InMemoryConnectionRepository(), store.secrets, default_catalog())
+    search = PgVectorSearch(store.secrets, Embedding(), driver.connect, runtime=runtime)
+    with pytest.raises(ConnectionUnavailable) as refused:
+        getattr(search, leg)([query()])
+    assert refused.value.code == "connection_not_found"
+    assert (store.reads, driver.attempts) == (0, 0)
+
+
+@pytest.mark.parametrize("leg", ["semantic", "lexical"])
+def test_the_rotation_retry_and_the_deadline_still_apply_through_the_runtime(leg):
+    now = [0.0]
+    store, driver = SlowSecrets(now, rotate=True), Connections(now, reject_first=True)
+    _, runtime = knowledge_runtime(store)
+    search = PgVectorSearch(store.secrets, Embedding(), driver.connect, runtime=runtime)
+    getattr(search, leg)([query()], deadline=Deadline(5.0, lambda: now[0]))
+    assert (store.reads, driver.attempts, driver.opened, driver.closed) == (2, 2, 1, 1)
+    slow = SlowSecrets(now, read_takes=0.7)
+    _, runtime = knowledge_runtime(slow)
+    late = Connections(now)
+    search = PgVectorSearch(slow.secrets, Embedding(), late.connect, runtime=runtime)
+    with pytest.raises(StageExpired):
+        getattr(search, leg)([query()], deadline=Deadline(now[0] + 0.5, lambda: now[0]))
+    assert late.attempts == 0

@@ -29,6 +29,7 @@ from ai_dlc.adapters.authorization import (
     InMemoryAuthorizationAuditSink,
     InMemoryPlatformAdminRepository,
 )
+from ai_dlc.adapters.onboarding import InMemoryOnboardingStore
 from ai_dlc.adapters.orchestrator.host import Dependencies, RuntimeApp
 from ai_dlc.adapters.tool_policy import InMemoryToolPolicyAuditSink, InMemoryToolPolicyRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
@@ -428,6 +429,9 @@ class FullStack:
             authorization=self.authorization,
             initiatives=self.initiatives,
             memberships=self.memberships,
+            onboarding_store=InMemoryOnboardingStore(
+                self.initiatives._repository, self.memberships
+            ),
             agent_registry=self.registry,
             router=router,
             classifier=classifier,
@@ -456,6 +460,7 @@ class FullStack:
                 connections=services.connections,
                 models=services.models,
                 platform_audit=services.platform_audit,
+                status=services.status,
             )
         )
         self.principals = {s: Principal(s, PROVIDER) for s in USERS}

@@ -81,6 +81,14 @@ class DeploymentConfig(ContractModel):
     gateway_targets: dict[str, str] = Field(default_factory=dict)
     # The one-use invocation table both sides share.
     invocation_table: str | None = Field(default=None, min_length=3, max_length=255)
+    # The functions that test connections: one for provider APIs, one inside the VPC for
+    # knowledge stores. Without them the control plane reports validation as unavailable.
+    connection_validator: str | None = Field(default=None, max_length=140)
+    knowledge_validator: str | None = Field(default=None, max_length=140)
+    # Which connections a validation function serves (validation functions only).
+    validator_scope: Literal["providers", "knowledge"] | None = None
+    # The parameter a gateway target function reads the Gateway's identifiers from.
+    gateway_parameter: str | None = Field(default=None, pattern=r"^/[A-Za-z0-9/_.-]{1,200}$")
     # Which target this function serves (gateway target functions only).
     gateway_target: Literal["Jira", "ServiceNow", "RemoteGit"] | None = None
 

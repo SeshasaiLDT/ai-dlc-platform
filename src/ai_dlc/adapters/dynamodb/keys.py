@@ -233,3 +233,56 @@ def binding_sk(
 
 
 # --- end connections and resource bindings ---------------------------------------------------
+
+
+# --- Approvals ---
+# Tool-operation approvals. Everything that holds approval content lives under the initiative;
+# the platform partitions hold only pointers (approval -> initiative, request key -> approval,
+# principal -> approval), so `get(approval_id)` needs no initiative argument.
+
+
+def tool_approval_pk(initiative_id: str, approval_id: str) -> str:
+    """Current snapshot (`META`), its immutable versions and its audit events."""
+    return f"{initiative(initiative_id)}#TOOLAPPROVAL#{part(approval_id)}"
+
+
+def tool_approval_version_sk(version: int | None = None) -> str:
+    return "VER#" if version is None else f"VER#{version:012d}"
+
+
+def tool_approval_event_sk(version: int | None = None) -> str:
+    """One audit event per version, so events sort in commit order."""
+    return "EVT#" if version is None else f"EVT#{version:012d}"
+
+
+def tool_approvals_pending_pk(initiative_id: str) -> str:
+    return f"{initiative(initiative_id)}#TOOLAPPROVALPENDING"
+
+
+def tool_approval_sk(approval_id: str = "") -> str:
+    return f"APPROVAL#{part(approval_id) if approval_id else ''}"
+
+
+def tool_approval_lookup_pk(approval_id: str) -> str:
+    """Platform pointer (`META`) from an approval ID to its initiative."""
+    return f"{PLATFORM}#TOOLAPPROVAL#{part(approval_id)}"
+
+
+def tool_approval_request_key_pk(request_key_digest: str) -> str:
+    """Uniqueness marker (`META`); the caller passes a fixed-width digest of the request key."""
+    return f"{PLATFORM}#TOOLAPPROVALKEY#{_id(request_key_digest)}"
+
+
+def principal_tool_approvals_pk(principal_id: str) -> str:
+    return f"{PLATFORM}#PRINCIPAL#{part(principal_id)}#TOOLAPPROVALS"
+
+
+def tool_approval_requested_sk(approval_id: str = "") -> str:
+    return f"REQUESTED#{part(approval_id) if approval_id else ''}"
+
+
+def tool_approval_decided_sk(approval_id: str = "") -> str:
+    return f"DECIDED#{part(approval_id) if approval_id else ''}"
+
+
+# --- end approvals ---

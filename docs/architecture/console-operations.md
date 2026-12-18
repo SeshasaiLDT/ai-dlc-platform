@@ -27,7 +27,8 @@ reject unknown fields.
 | 82 | `membership.set` | `initiative_id`, `principal_id`, `roles`, `enabled`, `expected_etag?` | the member, with `audit_recorded` | `initiative.membership.manage` | `authorization_failed`, `invalid_role`, `cannot_modify_self`, `stale_membership`, `audit_unavailable`, `membership_storage_failed` |
 
 Connection, model-configuration, onboarding and platform-audit operations
-(`platform.access`, `connection.*`, `model.*`, `initiative.onboard`, `audit.platform`) are
+(`platform.access`, `platform.status`, `connection.*`, `model.*`, `initiative.onboard`,
+`audit.platform`) are
 described in [connections](connections.md#operations).
 
 ## Behaviour that matters

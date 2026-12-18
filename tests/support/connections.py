@@ -13,6 +13,7 @@ from ai_dlc.adapters.secrets import InMemorySecretStore
 from ai_dlc.application.audit.trail import BindingAuditBridge
 from ai_dlc.application.connections.catalog import default_catalog
 from ai_dlc.application.connections.ports import DiscoveredTarget, ProbeFailure
+from ai_dlc.application.connections.validation import LocalConnectionChecker
 from ai_dlc.application.console.connections import RetrievalView
 from ai_dlc.application.console.models import AvailableModel
 from ai_dlc.application.model_registry import ModelRegistryAdmin, ModelRegistryReader
@@ -25,12 +26,25 @@ TARGETS = {
     "gitlab": (("trusted-owner", "trusted-repository"),),
     "bitbucket": (("trusted-owner", "trusted-repository"),),
 }
+# Each HTTP secret names the host it may be sent to, as an operator would write it.
 SECRETS = {
-    "github": {"token": "ghp-not-a-real-token"},
-    "gitlab": {"token": "glpat-not-a-real-token"},
-    "bitbucket": {"username": "svc", "password": "app-password-not-real"},
-    "jira": {"username": "svc@example.com", "token": "jira-token-not-real"},
-    "servicenow": {"username": "svc", "password": "snow-password-not-real"},
+    "github": {"token": "ghp-not-a-real-token", "allowed_hosts": ["api.github.com"]},
+    "gitlab": {"token": "glpat-not-a-real-token", "allowed_hosts": ["gitlab.com"]},
+    "bitbucket": {
+        "username": "svc",
+        "password": "app-password-not-real",
+        "allowed_hosts": ["api.bitbucket.org"],
+    },
+    "jira": {
+        "username": "svc@example.com",
+        "token": "jira-token-not-real",
+        "allowed_hosts": ["example.atlassian.net"],
+    },
+    "servicenow": {
+        "username": "svc",
+        "password": "snow-password-not-real",
+        "allowed_hosts": ["example.service-now.com"],
+    },
     "pgvector": {
         "username": "reader",
         "password": "pg-password-not-real",
@@ -57,9 +71,14 @@ class FakeProbe:
         self.rejected_versions: set[str] = set()
         self.raises: Exception | None = None
         self.calls: list[tuple[str, str, str]] = []
+        # Called once while a check is in flight, where another administrator can act.
+        self.during = None
 
     def _run(self, action, endpoint, secret) -> None:
         self.calls.append((action, endpoint.connection_id, secret.version_id))
+        if self.during is not None:
+            hook, self.during = self.during, None
+            hook()
         if self.raises is not None:
             raise self.raises
         if self.failure == "credential_rejected" or secret.version_id in self.rejected_versions:
@@ -153,6 +172,8 @@ class ConnectionParts:
             environments=frozenset({environment}),
             **options,
         )
+        # In AWS this runs in the validation function; here it is in process.
+        self.checker = LocalConnectionChecker(self.connections, self.secrets, self.catalog)
         self.model_repository = model_repository or InMemoryModelRegistryRepository()
         self.model_admin = ModelRegistryAdmin(self.model_repository, authorization, **options)
         self.model_reader = ModelRegistryReader(self.model_repository)
@@ -172,6 +193,7 @@ class ConnectionParts:
             connections=self.connections,
             connection_catalog=self.catalog,
             connection_secrets=self.secrets,
+            connection_checker=self.checker,
             bindings=self.bindings,
             retrieval=RETRIEVAL,
             model_admin=self.model_admin,

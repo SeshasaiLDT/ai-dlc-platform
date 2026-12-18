@@ -90,19 +90,35 @@ def test_only_agents_can_read_connection_secrets_and_only_under_their_environmen
     assert "secretsmanager:GetSecretValue" in TERRAFORM["agents.tf"]
     assert ":secret:${local.secret_path}/${type}/*" in TERRAFORM["agents.tf"]
     for name, text in TERRAFORM.items():
-        if name not in ("agents.tf", "ingestion.tf", "control_plane.tf"):
+        if name not in ("agents.tf", "ingestion.tf", "connections.tf"):
             assert "secretsmanager:Get" not in text, name
-    # The control plane reads connection secrets only to validate connections an administrator
-    # manages, so only when configuration is administered there (configuration_store =
-    # "dynamodb"), and only under this environment's connection path. By default it cannot.
+    # The control plane never reads a connection secret, in any configuration mode. To test a
+    # connection it may only invoke the validation functions, by name.
     control = TERRAFORM["control_plane.tf"]
-    assert control.count("secretsmanager:Get") == 1
-    grant = control[: control.index("secretsmanager:GetSecretValue")]
-    assert grant.rstrip().endswith('sid       = "ConnectionSecrets"\n      actions   = ["')
-    assert "for_each = local.durable_config ? [1] : []" in grant[-260:]
-    assert ":secret:${local.secret_path}/*" in control
-    assert 'durable_config    = var.configuration_store == "dynamodb"' in control
+    assert "secretsmanager" not in control and "local.secret_path" not in control
+    grant = control[control.index('sid     = "ConnectionValidation"') :]
+    assert 'actions = ["lambda:InvokeFunction"]' in grant[:120]
+    assert "for name in values(local.validator_names)" in grant[:260]
     assert re.search(r'variable "configuration_store" \{.*?default\s+= "seed"', ALL, re.S)
+    # The functions that do read them: one grant, scoped to each function's own secret types
+    # under this environment's connection path.
+    functions = TERRAFORM["connections.tf"]
+    assert functions.count("secretsmanager:Get") == 1
+    assert (
+        "for type in local.connection_secret_types[each.key] :\n"
+        '      "arn:${local.partition}:secretsmanager:${var.region}:${var.account_id}'
+        ':secret:${local.secret_path}/${type}/*"'
+    ) in functions
+    assert 'providers = ["git-repository", "jira", "servicenow"]' in functions
+    assert 'knowledge = ["knowledge"]' in functions
+    for target, kind in (
+        ("Jira", "jira"),
+        ("ServiceNow", "servicenow"),
+        ("RemoteGit", "git-repository"),
+    ):
+        assert re.search(
+            rf'{target}\s+= \{{ slug = "[a-z]+", secret_type = "{kind}" \}}', functions
+        )
     # The ingestion function reads exactly one secret, and it is not a connection secret.
     ingestion = TERRAFORM["ingestion.tf"]
     assert ingestion.count("secretsmanager:GetSecretValue") == 1
@@ -447,3 +463,85 @@ def test_the_database_command_applies_the_lexical_schema_after_the_base_schema_a
     assert zero < pending < loop.index('if [ "$pending" -eq 0 ]') < loop.index("return 0")
     assert loop.count("return 0") == 1 and "break" not in loop
     assert loop.count("die ") == 4 and 'sleep "$delay"' in loop and "-le 60" in loop
+
+
+def test_validation_runs_in_its_own_functions_with_only_what_each_needs():
+    functions = TERRAFORM["connections.tf"]
+    validator = functions[functions.index('resource "aws_lambda_function" "validator"') :]
+    validator = validator[: validator.index("\n}\n")]
+    assert 'command = ["ai_dlc.deployment.connection_validator.handler"]' in validator
+    assert "image_uri     = local.control_plane_uri" in validator
+    # Only the knowledge validator is in the VPC, on the private subnets, behind a security
+    # group whose only non-AWS destination is the database.
+    assert 'for_each = each.key == "knowledge" ? [1] : []' in validator
+    assert (
+        "aws_subnet.private" in validator
+        and "aws_security_group.knowledge_validator.id" in validator
+    )
+    egress = re.findall(
+        r'resource "aws_vpc_security_group_egress_rule" "knowledge_validator_(\w+)" \{(.*?)\n\}',
+        functions,
+        re.S,
+    )
+    assert sorted(name for name, _ in egress) == ["database", "dynamodb", "endpoints"]
+    assert all("cidr_ipv4" not in body for _, body in egress)
+    assert (
+        'resource "aws_vpc_security_group_ingress_rule" "database_from_knowledge_validator"'
+        in functions
+    )
+    # A validator reads connection records only, and writes nothing.
+    records = functions[functions.index('sid       = "ConnectionRecords"') :][:400]
+    assert 'actions   = ["dynamodb:GetItem"]' in records
+    assert '"dynamodb:LeadingKeys"' in records and '["PLATFORM#CONNECTIONS"]' in records
+    # Its settings are the ones the validator reads.
+    names = set(re.findall(r"AIDLC_DEPLOY_([A-Z_]+)\s*=", validator))
+    assert names == {
+        "VALIDATOR_SCOPE", "ENVIRONMENT", "REGION", "TABLE_NAME", "SECRET_PREFIX",
+        "CONNECTION_HOSTS",
+    }  # fmt: skip
+
+
+def test_the_gateway_its_targets_and_the_agents_are_wired_together():
+    functions, agents = TERRAFORM["connections.tf"], TERRAFORM["agents.tf"]
+    target = functions[functions.index('resource "aws_lambda_function" "gateway_target"') :]
+    target = target[: target.index("\n}\n")]
+    assert 'command = ["ai_dlc.deployment.gateway_target.handler"]' in target
+    assert "vpc_config" not in target
+    assert "AIDLC_DEPLOY_GATEWAY_TARGET      = each.key" in target
+    assert "AIDLC_DEPLOY_GATEWAY_PARAMETER   = local.gateway_parameter" in target
+    # Off by default, and only with durable configuration.
+    assert re.search(r'variable "enterprise_tools_enabled" \{.*?default\s+= false', ALL, re.S)
+    assert (
+        "tools_enabled       = var.enterprise_tools_enabled && local.connections_enabled"
+        in functions
+    )
+    # One stack: every agent role may call the Gateway; each target consumes invocations.
+    stack = functions[functions.index('resource "aws_cloudformation_stack" "enterprise_gateway"') :]
+    assert 'RuntimeRoleNames             = join(",", [for capability in local.capabilities' in stack
+    template = json.loads((ROOT / "infrastructure/agentcore/gateway.json").read_text())
+    assert template["Parameters"]["RuntimeRoleNames"]["Type"] == "CommaDelimitedList"
+    for policy in ("RuntimeGatewayInvokePolicy", "RuntimeInvocationWritePolicy"):
+        assert template["Resources"][policy]["Properties"]["Roles"] == {"Ref": "RuntimeRoleNames"}
+    assert set(re.findall(r"^    (\w+)\s+=", stack[: stack.index("\n}\n")], re.M)) == set(
+        template["Parameters"]
+    )
+    # Agents and the control plane learn the Gateway from the stack's outputs.
+    for name in ("GATEWAY_URL", "GATEWAY_ID", "GATEWAY_TARGETS", "INVOCATION_TABLE"):
+        assert (
+            f"AIDLC_DEPLOY_{name}" in agents
+            and f"AIDLC_DEPLOY_{name}" in TERRAFORM["control_plane.tf"]
+        )
+    for output in (
+        "GatewayId",
+        "JiraTargetId",
+        "ServiceNowTargetId",
+        "RemoteGitTargetId",
+        "InvocationTableName",
+    ):
+        assert output in template["Outputs"] and f'"{output}"' in functions
+    # The parameter the targets read holds exactly the four identifiers, none secret.
+    parameter = functions[functions.index('resource "aws_ssm_parameter" "enterprise_gateway"') :]
+    assert set(re.findall(r"^    (\w+)\s+=", parameter[: parameter.index("\n}\n")], re.M)) == {
+        "gateway_url", "gateway_id", "gateway_targets", "invocation_table",
+    }  # fmt: skip
+    assert 'type        = "String"' in parameter

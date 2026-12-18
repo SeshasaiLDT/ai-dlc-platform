@@ -199,8 +199,15 @@ def test_connections_are_added_validated_and_assigned_through_the_composed_stack
         # No secret yet: reported as such, with nothing from the secret store.
         status, tested = await pat.call("connection.test", ref)
         assert (tested["health"], tested["last_error"]) == ("unhealthy", "secret_not_found")
+        document = {"token": "ghp-not-real", "allowed_initiatives": [INITIATIVE]}
+        stack.connections.secret_store.rotate(secret, document)
+        # A secret that does not say where it may be sent is not sent anywhere.
+        status, tested = await pat.call("connection.test", ref)
+        assert tested["last_error"] == "secret_endpoint_unbound"
+        assert tested["validation_required"] is True
+        assert stack.connections.probes["github"].calls == []
         stack.connections.secret_store.rotate(
-            secret, {"token": "ghp-not-real", "allowed_initiatives": [INITIATIVE]}
+            secret, {**document, "allowed_hosts": ["api.github.com"]}
         )
         stack.connections.probes["github"].failure = "credential_rejected"
         status, tested = await pat.call("connection.test", ref)
@@ -208,6 +215,13 @@ def test_connections_are_added_validated_and_assigned_through_the_composed_stack
         stack.connections.probes["github"].failure = None
         status, tested = await pat.call("connection.rotate", ref)
         assert (status, tested["health"], tested["last_error"]) == (200, "healthy", None)
+        assert tested["validation_required"] is False
+        status, state = await pat.call("platform.status", {})
+        assert status == 200 and state["connections"]["healthy"] == 1, state
+        assert {item["id"] for item in state["capabilities"] if item["available"]} >= {
+            "connection_validation"
+        }
+        assert (await dana.call("platform.status", {"initiative_id": INITIATIVE}))[0] == 403
 
         # The initiative's own administrator sees and assigns it, and cannot edit it.
         scoped = {**ref, "initiative_id": INITIATIVE}
@@ -215,6 +229,8 @@ def test_connections_are_added_validated_and_assigned_through_the_composed_stack
         assert status == 200 and seen["connection_id"] == "acme-github"
         status, targets = await ada.call("connection.targets", scoped)
         assert status == 200 and targets["items"]
+        assert targets["connection_id"] == "acme-github"
+        discovered_at = targets["connection_revision"]
         assign = {
             "initiative_id": INITIATIVE,
             "connection_id": "acme-github",
@@ -224,7 +240,14 @@ def test_connections_are_added_validated_and_assigned_through_the_composed_stack
         }
         status, refused = await ada.call("connection.assign", {**assign, "access": "read_write"})
         assert status in (400, 409), refused
-        status, assigned = await ada.call("connection.assign", assign)
+        # Targets chosen from an earlier revision of the connection are refused.
+        status, refused = await ada.call(
+            "connection.assign", {**assign, "connection_revision": discovered_at - 1}
+        )
+        assert (status, refused["error"]) == (409, "stale_connection")
+        status, assigned = await ada.call(
+            "connection.assign", {**assign, "connection_revision": discovered_at}
+        )
         assert status == 200, assigned
         status, listed = await ada.call("connection.assignments", {"initiative_id": INITIATIVE})
         bound = {
