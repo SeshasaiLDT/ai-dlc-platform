@@ -1,0 +1,105 @@
+"""How a live provider adapter reaches its system: endpoint and credential, checked every call.
+
+Adapters never read connection records or secrets themselves. They ask ``ConnectionRuntime``
+with what a resolved Resource Binding gave them (type, alias, initiative) and whether the call
+writes. The runtime refuses when the connection is missing, disabled, of another type, not
+assigned to that initiative, or read-only for a write; only then is the secret read. The
+callback runs with the credential and is retried once with a re-read secret if the remote
+system rejects it and the stored version has changed (rotation).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TypeVar
+
+from ai_dlc.application.resource_bindings.models import ResourceType
+from ai_dlc.application.secrets import ConnectionSecret, ConnectionSecrets, SecretError
+
+from .catalog import ConnectionCatalog
+from .models import AccessMode, Connection, ConnectionStatus
+from .ports import ConnectionEndpoint, ConnectionRepository
+
+T = TypeVar("T")
+
+
+class ConnectionUnavailable(Exception):
+    """Content-free. Adapters map it to their ``UPSTREAM_AUTH_CONFIGURATION`` failure."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def endpoint_of(connection: Connection) -> ConnectionEndpoint:
+    return ConnectionEndpoint(
+        connection.connection_id,
+        connection.provider_id,
+        dict(connection.settings),
+        connection.access,
+    )
+
+
+def has_required_fields(secret: ConnectionSecret, alternatives) -> bool:
+    return any(all(secret.has(name) for name in fields) for fields in alternatives)
+
+
+class ConnectionRuntime:
+    def __init__(
+        self,
+        connections: ConnectionRepository,
+        secrets: ConnectionSecrets,
+        catalog: ConnectionCatalog,
+    ) -> None:
+        self._connections, self._secrets, self._catalog = connections, secrets, catalog
+
+    def endpoint(
+        self,
+        resource_type: ResourceType,
+        connection_alias: str,
+        *,
+        initiative_id: str,
+        write: bool = False,
+    ) -> ConnectionEndpoint:
+        try:
+            connection = self._connections.find(connection_alias)
+        except Exception:
+            raise ConnectionUnavailable("connection_store_unavailable") from None
+        if connection is None:
+            raise ConnectionUnavailable("connection_not_found")
+        descriptor = self._catalog.find(connection.provider_id)
+        if descriptor is None or descriptor.resource_type is not resource_type:
+            raise ConnectionUnavailable("connection_type_mismatch")
+        if connection.status is not ConnectionStatus.ENABLED:
+            raise ConnectionUnavailable("connection_disabled")
+        if initiative_id not in connection.initiatives:
+            raise ConnectionUnavailable("connection_not_assigned")
+        if write and connection.access is not AccessMode.READ_WRITE:
+            raise ConnectionUnavailable("connection_read_only")
+        return endpoint_of(connection)
+
+    def use(
+        self,
+        resource_type: ResourceType,
+        connection_alias: str,
+        *,
+        initiative_id: str,
+        write: bool,
+        call: Callable[[ConnectionEndpoint, ConnectionSecret], T],
+    ) -> T:
+        endpoint = self.endpoint(
+            resource_type, connection_alias, initiative_id=initiative_id, write=write
+        )
+        required = self._catalog.get(endpoint.provider_id).secret_fields
+
+        def checked(secret: ConnectionSecret) -> T:
+            if not has_required_fields(secret, required):
+                raise ConnectionUnavailable("secret_missing_fields")
+            return call(endpoint, secret)
+
+        try:
+            return self._secrets.with_rotation(
+                resource_type, connection_alias, initiative_id=initiative_id, use=checked
+            )
+        except SecretError:
+            raise ConnectionUnavailable("secret_unavailable") from None

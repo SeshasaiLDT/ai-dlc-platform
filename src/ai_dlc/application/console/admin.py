@@ -41,7 +41,9 @@ from ai_dlc.application.authorization.ports import (
 )
 from ai_dlc.application.initiative_validation.models import ValidationSeverity
 from ai_dlc.application.initiatives.errors import (
+    InitiativeAlreadyExistsError,
     InitiativeEventDeliveryError,
+    InitiativeNotFoundError,
     InitiativeRevisionConflictError,
 )
 from ai_dlc.application.planning.models import Identifier
@@ -65,6 +67,14 @@ class InitiativeRef(ContractModel):
 
 class ProfileChange(InitiativeRef):
     profile: dict = Field(max_length=64)
+
+
+class OnboardInitiative(ProfileChange):
+    """A new initiative and its first administrator. Platform administrators only."""
+
+    administrator_id: str = Field(min_length=1, max_length=256, pattern=r"^\S+$")
+    # Validate and report findings without creating anything.
+    dry_run: bool = False
 
 
 class ActivateConfiguration(ProfileChange):
@@ -92,6 +102,17 @@ class ConfigurationView(ContractModel):
     revision: int
     profile: dict
     # Set on activation only. False: committed, but the audit outcome could not be recorded.
+    audit_recorded: bool | None = None
+
+
+class OnboardingResult(ContractModel):
+    initiative_id: str
+    valid: bool
+    findings: tuple[Finding, ...]
+    # False for a dry run and for a profile with errors: nothing was created.
+    created: bool
+    revision: int | None = None
+    administrator_id: str | None = None
     audit_recorded: bool | None = None
 
 
@@ -242,6 +263,89 @@ class InitiativeAdmin:
     def _outcome(self, change, action, result, details, reason_code=None) -> bool:
         """After the write was tried. Never raises for a trail failure."""
         return self._audit.try_record(self._event(change, action, result, details, reason_code))
+
+    # -- onboarding -------------------------------------------------------------------------
+
+    def onboard(self, request: OnboardInitiative, principal: Principal) -> OnboardingResult:
+        """Create an initiative and name its first administrator.
+
+        The only way an initiative comes to exist after deployment, and the only membership a
+        platform administrator writes: from then on the initiative's own administrator manages
+        its configuration and members. If the initiative was created but naming the
+        administrator failed, the same request finishes the job; nothing else may be onboarded
+        over an existing initiative.
+        """
+        if not self._access.is_platform_admin(principal):
+            raise ConsoleError("authorization_failed")
+        initiative_id, administrator = request.initiative_id, request.administrator_id
+        findings, profile = self._findings(request)
+        valid = profile is not None and not any(f.severity == "error" for f in findings)
+        result = OnboardingResult(
+            initiative_id=initiative_id, valid=valid, findings=findings, created=False
+        )
+        if request.dry_run or not valid:
+            return result
+        try:
+            existing = self._registry.get(initiative_id)
+        except InitiativeNotFoundError:
+            existing = None
+        except Exception:
+            raise ConsoleError("configuration_storage_failed") from None
+        if existing is not None and (
+            existing.profile != profile
+            or self._memberships.list_initiative_memberships(initiative_id)
+        ):
+            raise ConsoleError("initiative_exists")
+        if self._audit is None:
+            raise ConsoleError("audit_unavailable")
+        correlation = uuid4().hex
+
+        def event(action, outcome, reason_code=None):
+            return self._audit.event(
+                actor=Actor.user(principal),
+                action=action,
+                target_type="initiative",
+                target_id=initiative_id,
+                initiative_id=None,  # the platform's trail: the initiative has no readers yet
+                result=outcome,
+                reason_code=reason_code,
+                correlation_id=correlation,
+                details={"administrator_id": administrator},
+            )
+
+        try:
+            self._audit.record(event("initiative.onboarding_requested", "unknown"))
+        except AuditError:
+            raise ConsoleError("audit_unavailable") from None
+        failed = "initiative.onboarding_failed"
+        try:
+            registered = existing or self._registry.create(profile)
+        except InitiativeAlreadyExistsError:
+            self._audit.try_record(event(failed, "failure", "initiative_exists"))
+            raise ConsoleError("initiative_exists") from None
+        except InitiativeEventDeliveryError as error:
+            registered = error.committed
+        except Exception:
+            self._audit.try_record(event(failed, "unknown", "configuration_storage_failed"))
+            raise ConsoleError("configuration_storage_failed") from None
+        try:
+            self._memberships.put_membership(
+                InitiativeMembership(administrator, initiative_id, (Role.INITIATIVE_ADMIN,)),
+                expected_version=None,
+            )
+        except Exception:
+            # The initiative exists without an administrator; repeating the request names one.
+            self._audit.try_record(event(failed, "unknown", "membership_storage_failed"))
+            raise ConsoleError("membership_storage_failed") from None
+        recorded = self._audit.try_record(event("initiative.onboarded", "success"))
+        return result.model_copy(
+            update={
+                "created": True,
+                "revision": registered.current_revision,
+                "administrator_id": administrator,
+                "audit_recorded": recorded,
+            }
+        )
 
     # -- configuration ----------------------------------------------------------------------
 

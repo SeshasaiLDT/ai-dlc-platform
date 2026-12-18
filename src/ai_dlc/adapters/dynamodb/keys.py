@@ -153,3 +153,83 @@ def approval_ref_pk(initiative_id: str, approval_id: str) -> str:
 
 def check_record_pk(initiative_id: str, record_id: str) -> str:
     return f"{initiative(initiative_id)}#CHECK#{_id(record_id)}"
+
+
+# --- Configuration registries: initiatives, memberships, platform admins, models -----------
+# Platform-scoped partitions start with `PLATFORM#`; the rest start with the initiative.
+
+INITIATIVE_DIRECTORY_PK = f"{PLATFORM}#INITIATIVES"
+PLATFORM_ADMINS_PK = f"{PLATFORM}#ADMINS"
+MODEL_REGISTRY_PK = f"{PLATFORM}#MODELS"
+MODEL_AUDIT_PK = f"{PLATFORM}#MODELAUDIT"
+
+
+def initiative_config_pk(initiative_id: str) -> str:
+    """Current registration (`META`) and its immutable revisions."""
+    return f"{initiative(initiative_id)}#CONFIG"
+
+
+def initiative_revision_sk(revision: int | None = None) -> str:
+    return "REV#" if revision is None else f"REV#{revision:012d}"
+
+
+def initiative_directory_sk(initiative_id: str = "") -> str:
+    return f"INIT#{_id(initiative_id) if initiative_id else ''}"
+
+
+def initiative_members_pk(initiative_id: str) -> str:
+    return f"{initiative(initiative_id)}#MEMBERS"
+
+
+def member_sk(principal_id: str = "") -> str:
+    return f"MEMBER#{part(principal_id) if principal_id else ''}"
+
+
+def principal_memberships_pk(principal_id: str) -> str:
+    return f"{PLATFORM}#PRINCIPAL#{part(principal_id)}"
+
+
+def principal_membership_sk(initiative_id: str = "") -> str:
+    return f"MEMBERSHIP#{_id(initiative_id) if initiative_id else ''}"
+
+
+def platform_admin_sk(principal_id: str = "") -> str:
+    return f"ADMIN#{part(principal_id) if principal_id else ''}"
+
+
+def model_sk(deployment_id: str = "") -> str:
+    return f"MODEL#{_id(deployment_id) if deployment_id else ''}"
+
+
+def model_audit_sk(instant: datetime, deployment_id: str, revision: int) -> str:
+    """Orders by time, then deployment and revision."""
+    return f"{timestamp(instant)}#{_id(deployment_id)}#{revision:012d}"
+
+
+# --- end configuration registries ----------------------------------------------------------
+
+
+# --- Connections and Resource Bindings ------------------------------------------------------
+# Platform configuration. Bindings share one partition so the cross-initiative isolation rules
+# are checked against a consistent read, and `BINDING_GUARD_SK` serialises their writes.
+
+CONNECTIONS_PK = f"{PLATFORM}#CONNECTIONS"
+BINDINGS_PK = f"{PLATFORM}#BINDINGS"
+BINDING_GUARD_SK = "GUARD"
+
+
+def connection_sk(connection_id: str = "") -> str:
+    return f"CONN#{_id(connection_id) if connection_id else ''}"
+
+
+def binding_sk(
+    environment: str = "", initiative_id: str = "", resource_type: str = "", logical_id: str = ""
+) -> str:
+    """`BIND#<environment>#<initiative>#<type>#<logical id>`; trailing parts may be left out."""
+    pieces = [
+        _id(value) for value in (environment, initiative_id, resource_type, logical_id) if value
+    ]
+    return "BIND#" + "".join(f"{piece}#" for piece in pieces)
+
+
+# --- end connections and resource bindings ---------------------------------------------------

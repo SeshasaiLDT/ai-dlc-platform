@@ -208,6 +208,7 @@ class GovernedRemoteGitService:
                                     binding,
                                     context.resource_context.correlation_id,
                                     context.timeout_seconds,
+                                    resolved.binding.key.initiative_id,
                                 )
                                 if isinstance(request, UpdatePullRequestRequest):
                                     current = provider.get_pull_request(

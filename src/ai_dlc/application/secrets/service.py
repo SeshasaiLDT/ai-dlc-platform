@@ -84,6 +84,46 @@ class ConnectionSecrets:
             raise SecretAccessDeniedError
         return secret
 
+    def resolve_for(
+        self,
+        resource_type: ResourceType,
+        connection_alias: str,
+        *,
+        initiatives: frozenset[str],
+        refresh: bool = False,
+    ) -> ConnectionSecret:
+        """For validating a connection before any initiative uses it.
+
+        A secret that lists ``allowed_initiatives`` is returned only when every initiative the
+        connection is offered to is on that list, so a connection cannot be validated (or
+        offered) more widely than its credential allows.
+        """
+        if resource_type not in self._allowed_types:
+            raise SecretAccessDeniedError
+        try:
+            name = SecretRef(self._prefix, self._environment, resource_type, connection_alias).name
+        except ValueError:
+            raise SecretAccessDeniedError from None
+        secret = None if refresh else self._cached(name)
+        if secret is None:
+            try:
+                secret = parse_secret(self._store.get(name))
+            except SecretError:
+                raise
+            except Exception:
+                raise SecretUnavailableError from None
+            with self._lock:
+                self._cache[name] = (self._clock(), secret)
+        if secret.allowed_initiatives is not None and not (
+            frozenset(initiatives) <= secret.allowed_initiatives
+        ):
+            raise SecretAccessDeniedError
+        return secret
+
+    def reference(self, resource_type: ResourceType, connection_alias: str) -> str:
+        """The only secret name a connection of this type and alias may use here."""
+        return SecretRef(self._prefix, self._environment, resource_type, connection_alias).name
+
     def _cached(self, name: str) -> ConnectionSecret | None:
         with self._lock:
             entry = self._cache.get(name)

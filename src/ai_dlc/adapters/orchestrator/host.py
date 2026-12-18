@@ -75,6 +75,11 @@ class Dependencies:
     routing: object | None = None
     approval_review: object | None = None
     administration: object | None = None
+    # Connections and model configuration (console.connections / console.models), and the
+    # platform-scoped audit view. Each absent one answers 503.
+    connections: object | None = None
+    models: object | None = None
+    platform_audit: object | None = None
     # Optional Tracer: one `api.request` span per authenticated invocation.
     tracer: object | None = None
 

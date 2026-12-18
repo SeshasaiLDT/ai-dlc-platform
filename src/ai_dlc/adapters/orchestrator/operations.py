@@ -14,6 +14,8 @@ from ai_dlc.application.audit import trail as audit
 from ai_dlc.application.console import access as console_access
 from ai_dlc.application.console import admin as console_admin
 from ai_dlc.application.console import approvals as console_approvals
+from ai_dlc.application.console import connections as console_connections
+from ai_dlc.application.console import models as console_models
 from ai_dlc.application.console import routing as console_routing
 from ai_dlc.application.console.errors import ConsoleError
 from ai_dlc.application.observability import metrics_query, trace_query
@@ -68,6 +70,7 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "approval.get": ("approval_review", console_approvals.ApprovalRef, "get"),
     "approval.approve": ("approval_review", console_approvals.DecideApproval, "approve"),
     "approval.reject": ("approval_review", console_approvals.DecideApproval, "reject"),
+    "initiative.onboard": ("administration", console_admin.OnboardInitiative, "onboard"),
     "initiative.options": ("administration", console_admin.InitiativeRef, "options"),
     "initiative.get": ("administration", console_admin.InitiativeRef, "get"),
     "initiative.validate": ("administration", console_admin.ProfileChange, "validate"),
@@ -75,6 +78,34 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "initiative.revisions": ("administration", console_admin.InitiativeRef, "revisions"),
     "membership.list": ("administration", console_admin.InitiativeRef, "members"),
     "membership.set": ("administration", console_admin.SetMembership, "set_member"),
+    # Connections and model configuration.
+    "platform.access": ("access", console_access.PlatformAccessRequest, "platform"),
+    "audit.platform": ("platform_audit", audit.ListPlatformAuditEvents, "list"),
+    "connection.catalog": ("connections", console_connections.Scope, "catalog"),
+    "connection.list": ("connections", console_connections.Scope, "list"),
+    "connection.get": ("connections", console_connections.ConnectionRef, "get"),
+    "connection.create": ("connections", console_connections.CreateConnection, "create"),
+    "connection.update": ("connections", console_connections.UpdateConnection, "update"),
+    "connection.set_status": (
+        "connections",
+        console_connections.SetConnectionStatus,
+        "set_status",
+    ),
+    "connection.test": ("connections", console_connections.ConnectionRef, "test"),
+    "connection.rotate": ("connections", console_connections.RotateConnection, "rotate"),
+    "connection.targets": ("connections", console_connections.ListTargets, "targets"),
+    "connection.assignments": (
+        "connections",
+        console_connections.AssignmentScope,
+        "assignments",
+    ),
+    "connection.assign": ("connections", console_connections.AssignConnection, "assign"),
+    "connection.unassign": ("connections", console_connections.UnassignConnection, "unassign"),
+    "model.list": ("models", console_connections.Scope, "list"),
+    "model.available": ("models", console_models.NoRequest, "available"),
+    "model.register": ("models", console_models.RegisterModel, "register"),
+    "model.update": ("models", console_models.UpdateModel, "update"),
+    "model.set_enabled": ("models", console_models.SetModelEnabled, "set_enabled"),
 }
 
 

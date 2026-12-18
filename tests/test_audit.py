@@ -196,7 +196,10 @@ def test_events_cannot_be_modified_through_application_paths():
     # Events are frozen values and no host operation writes the trail.
     with pytest.raises(Exception, match="frozen"):
         event.result = "denied"
-    assert {name for name in OPERATIONS if name.startswith("audit.")} == {"audit.list"}
+    assert {name for name in OPERATIONS if name.startswith("audit.")} == {
+        "audit.list",
+        "audit.platform",  # read-only as well: the platform-scoped view
+    }
     # Every audit write is create-only.
     w.create()
     writes = [

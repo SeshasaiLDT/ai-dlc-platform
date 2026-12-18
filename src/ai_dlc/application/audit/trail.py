@@ -152,6 +152,55 @@ class AuditQueryService:
             raise WorkspaceError("audit_storage_failed") from None
 
 
+class ListPlatformAuditEvents(ContractModel):
+    """Platform-scoped events: connection and model configuration."""
+
+    day: date | None = None
+    target_type: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,47}$")
+    target_id: str | None = Field(default=None, min_length=1, max_length=256)
+    limit: int = Limit
+    cursor: str | None = Cursor
+
+    @model_validator(mode="after")
+    def one_selector(self):
+        if (self.target_type is None) != (self.target_id is None):
+            raise ValueError("target_type and target_id go together")
+        if self.target_type is not None and self.day is not None:
+            raise ValueError("select by day or by target")
+        return self
+
+
+class PlatformAuditQueryService:
+    """Platform administrators read the platform's own trail. Nobody edits it."""
+
+    def __init__(self, is_platform_admin, store: AuditStore, *, clock=lambda: datetime.now(UTC)):
+        self._allowed, self.store, self.clock = is_platform_admin, store, clock
+
+    def list(self, request: ListPlatformAuditEvents, principal) -> Page[AuditEvent]:
+        request = ListPlatformAuditEvents.model_validate(request.model_dump())
+        if self._allowed(principal) is not True:
+            raise WorkspaceError("authorization_failed")
+        try:
+            if request.target_type is not None:
+                return self.store.list_target(
+                    None,
+                    request.target_type,
+                    request.target_id,
+                    limit=request.limit,
+                    cursor=request.cursor,
+                )
+            return self.store.list_day(
+                None,
+                request.day or self.clock().astimezone(UTC).date(),
+                limit=request.limit,
+                cursor=request.cursor,
+            )
+        except WorkspaceError:
+            raise
+        except Exception:
+            raise WorkspaceError("audit_storage_failed") from None
+
+
 # -- execution transitions ------------------------------------------------------------------
 
 _ATTEMPT_RESULT = {"succeeded": "success", "failed": "failure", "cancelled": "failure"}

@@ -8,9 +8,12 @@ Anything omitted leaves its operations answering ``503 <service>_not_configured`
 
 from dataclasses import dataclass
 
+from ai_dlc.application.audit.trail import PlatformAuditQueryService
 from ai_dlc.application.console.access import AccessService
 from ai_dlc.application.console.admin import InitiativeAdmin
 from ai_dlc.application.console.approvals import ApprovalConsole
+from ai_dlc.application.console.connections import ConnectionAdmin
+from ai_dlc.application.console.models import ModelConsole
 from ai_dlc.application.console.routing import RouteService
 from ai_dlc.application.initiative_validation.service import InitiativeValidationService
 
@@ -21,6 +24,9 @@ class ConsoleServices:
     routing: RouteService | None = None
     approval_review: ApprovalConsole | None = None
     administration: InitiativeAdmin | None = None
+    connections: ConnectionAdmin | None = None
+    models: ModelConsole | None = None
+    platform_audit: PlatformAuditQueryService | None = None
 
 
 def build_console_services(
@@ -39,11 +45,61 @@ def build_console_services(
     artifacts=None,
     validation: InitiativeValidationService | None = None,
     audit=None,
+    connections=None,
+    connection_catalog=None,
+    connection_secrets=None,
+    bindings=None,
+    retrieval=None,
+    model_admin=None,
+    model_reader=None,
+    model_inventory=None,
+    audit_store=None,
 ) -> ConsoleServices:
-    """``memberships`` must also implement ``MembershipAdminRepository`` for administration."""
-    access = AccessService(contexts, memberships, initiatives, environment=environment)
+    """``memberships`` must also implement ``MembershipAdminRepository`` for administration.
+
+    Connection administration needs a *shared, durable* connection repository and binding
+    registry (``connections``, ``bindings``), the provider catalog and a ``ConnectionSecrets``
+    that can read connection secrets. Model configuration needs ``model_admin`` and
+    ``model_reader`` over a shared registry repository. Leaving them out leaves those
+    operations answering 503 rather than changing one process's memory.
+    """
+
+    def platform_admin(principal) -> bool:
+        from ai_dlc.application.authorization.decisions import PlatformAuthorizationRequest
+
+        try:
+            return authorization.evaluate(PlatformAuthorizationRequest(principal)).allowed
+        except Exception:  # noqa: BLE001 - an unanswerable check is a denial
+            return False
+
+    access = AccessService(
+        contexts, memberships, initiatives, environment=environment, platform_admin=platform_admin
+    )
+    connection_admin = (
+        ConnectionAdmin(
+            access,
+            authorization,
+            initiatives,
+            connections,
+            connection_catalog,
+            connection_secrets,
+            bindings,
+            audit,
+            environment=environment,
+            retrieval=retrieval,
+        )
+        if None not in (connections, connection_catalog, connection_secrets, bindings)
+        else None
+    )
     return ConsoleServices(
         access=access,
+        connections=connection_admin,
+        models=ModelConsole(connection_admin, model_admin, model_reader, model_inventory, audit)
+        if connection_admin is not None and model_admin is not None and model_reader is not None
+        else None,
+        platform_audit=PlatformAuditQueryService(platform_admin, audit_store)
+        if audit_store is not None
+        else None,
         routing=RouteService(access, router, agent_registry, classifier)
         if router is not None and agent_registry is not None
         else None,

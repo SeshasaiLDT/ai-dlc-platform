@@ -181,6 +181,7 @@ class GovernedServiceNowService:
                                 binding,
                                 context.resource_context.correlation_id,
                                 context.timeout_seconds,
+                                resolved.binding.key.initiative_id,
                             )
                             if operation in (
                                 ServiceNowOperation.UPDATE_RECORD,

@@ -178,6 +178,7 @@ class GovernedJiraService:
                                 binding,
                                 context.resource_context.correlation_id,
                                 context.timeout_seconds,
+                                resolved.binding.key.initiative_id,
                             )
                             raw = self._dispatch(operation, provider_context, request)
                             data = self._normalize(operation, request, raw)

@@ -201,12 +201,17 @@ class ResourceBinding:
     revision: int
     created_at: datetime
     updated_at: datetime
+    # The most this binding may be used for. WRITE keeps what authorization and tool policy
+    # already allow; READ refuses every write resolution, whatever else would permit it.
+    access: ResourceAccess = ResourceAccess.WRITE
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, ResourceBindingKey) or not isinstance(
             self.details, _DETAIL_TYPES[self.key.resource_type]
         ):
             raise ValueError("binding type does not match key")
+        if not isinstance(self.access, ResourceAccess):
+            raise ValueError("invalid binding access")
         if not isinstance(self.status, BindingStatus):
             raise ValueError("invalid binding status")
         if type(self.revision) is not int or self.revision < 1:

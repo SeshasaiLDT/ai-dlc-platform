@@ -48,12 +48,44 @@ class AccessView(ContractModel):
     can_decide_approvals: bool
     can_manage_configuration: bool
     can_manage_memberships: bool
+    # Connections and model configuration: the initiative's administrator, or the platform's.
+    can_manage_connections: bool = False
+    platform_admin: bool = False
+
+
+class PlatformAccessRequest(ContractModel):
+    pass
+
+
+class PlatformAccessView(ContractModel):
+    platform_admin: bool
 
 
 class AccessService:
-    def __init__(self, contexts, memberships, registry, *, environment: str = "runtime"):
+    def __init__(
+        self,
+        contexts,
+        memberships,
+        registry,
+        *,
+        environment: str = "runtime",
+        platform_admin=None,
+    ):
         self._contexts, self._memberships = contexts, memberships
         self._registry, self._environment = registry, environment
+        # principal -> bool, answered by the authorization service. None: nobody is one.
+        self._platform_admin = platform_admin
+
+    def is_platform_admin(self, principal: Principal) -> bool:
+        return self._is_platform_admin(principal)
+
+    def _is_platform_admin(self, principal: Principal) -> bool:
+        return self._platform_admin is not None and self._platform_admin(principal) is True
+
+    def platform(self, request: PlatformAccessRequest, principal: Principal) -> PlatformAccessView:
+        if not isinstance(principal, Principal):
+            raise ConsoleError("authorization_failed")
+        return PlatformAccessView(platform_admin=self._is_platform_admin(principal))
 
     def trusted(self, principal: Principal, initiative_id: str):
         """Active initiative and enabled membership, resolved now."""
@@ -97,6 +129,7 @@ class AccessService:
         trusted = self.trusted(principal, request.initiative_id)
         resolved = trusted.resolution.authorization
         admin = resolved.admin_permissions
+        platform_admin = self._is_platform_admin(principal)
         return AccessView(
             initiative_id=request.initiative_id,
             initiative_name=trusted.resolution.profile.initiative.name,
@@ -109,6 +142,9 @@ class AccessService:
             can_decide_approvals=AdminPermission.INITIATIVE_APPROVAL_MANAGE in admin,
             can_manage_configuration=AdminPermission.INITIATIVE_POLICY_MANAGE in admin,
             can_manage_memberships=AdminPermission.INITIATIVE_MEMBERSHIP_MANAGE in admin,
+            can_manage_connections=platform_admin
+            or AdminPermission.INITIATIVE_POLICY_MANAGE in admin,
+            platform_admin=platform_admin,
         )
 
 
@@ -119,4 +155,6 @@ __all__ = [
     "InitiativeDirectory",
     "InitiativeSummary",
     "ListInitiatives",
+    "PlatformAccessRequest",
+    "PlatformAccessView",
 ]

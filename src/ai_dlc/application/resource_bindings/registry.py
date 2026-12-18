@@ -70,12 +70,17 @@ class ResourceBindingRegistry:
         self._clock = clock
 
     def register(
-        self, key: ResourceBindingKey, details: BindingDetails, *, correlation_id: str
+        self,
+        key: ResourceBindingKey,
+        details: BindingDetails,
+        *,
+        correlation_id: str,
+        access: ResourceAccess = ResourceAccess.WRITE,
     ) -> ResourceBinding:
         self._check_environment(key.environment)
         self._check_correlation_id(correlation_id)
         now = self._now()
-        binding = ResourceBinding(key, details, BindingStatus.ACTIVE, 1, now, now)
+        binding = ResourceBinding(key, details, BindingStatus.ACTIVE, 1, now, now, access)
         self._repository.insert(binding)
         self._emit(BindingEventType.CREATED, binding, correlation_id)
         return binding
@@ -108,12 +113,14 @@ class ResourceBindingRegistry:
         *,
         expected_revision: int,
         correlation_id: str,
+        access: ResourceAccess | None = None,
     ) -> ResourceBinding:
         current = self.get(key)
         self._check_correlation_id(correlation_id)
         updated = replace(
             current,
             details=details,
+            access=current.access if access is None else access,
             status=BindingStatus.ACTIVE,
             revision=current.revision + 1,
             updated_at=self._now(),
@@ -168,6 +175,8 @@ class ResourceBindingRegistry:
         binding = self.get(key)
         if binding.status is not BindingStatus.ACTIVE:
             raise BindingResolutionDeniedError("resource binding disabled")
+        if access is ResourceAccess.WRITE and binding.access is not ResourceAccess.WRITE:
+            raise BindingResolutionDeniedError("resource binding is read-only")
         if isinstance(binding.details, KnowledgeBinding):
             self._check_knowledge_filter(binding)
         if isinstance(binding.details, GitRepositoryBinding):
