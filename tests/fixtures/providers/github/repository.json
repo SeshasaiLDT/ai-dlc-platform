@@ -1,0 +1,18 @@
+{
+  "id": 1001,
+  "name": "billing",
+  "full_name": "example-org/billing",
+  "private": true,
+  "owner": {
+    "login": "example-org",
+    "id": 7,
+    "type": "Organization"
+  },
+  "default_branch": "main",
+  "archived": false,
+  "permissions": {
+    "admin": false,
+    "push": true,
+    "pull": true
+  }
+}

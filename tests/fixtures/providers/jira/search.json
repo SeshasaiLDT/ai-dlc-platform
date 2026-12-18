@@ -1,0 +1,66 @@
+{
+  "issues": [
+    {
+      "id": "10001",
+      "key": "EX-7",
+      "self": "https://jira.invalid/rest/api/3/issue/10001",
+      "fields": {
+        "summary": "Add login flow",
+        "status": {
+          "name": "In Progress",
+          "id": "3"
+        },
+        "issuetype": {
+          "name": "Story",
+          "id": "10001"
+        },
+        "priority": {
+          "name": "High",
+          "id": "2"
+        },
+        "assignee": {
+          "accountId": "5b10a2844c20165700ede21g",
+          "displayName": "Example Developer"
+        },
+        "updated": "2024-05-01T10:15:30.000+0000",
+        "project": {
+          "id": "10000",
+          "key": "EX",
+          "name": "Example"
+        }
+      }
+    },
+    {
+      "id": "10001",
+      "key": "EX-8",
+      "self": "https://jira.invalid/rest/api/3/issue/10001",
+      "fields": {
+        "summary": "Add logout",
+        "status": {
+          "name": "To Do",
+          "id": "3"
+        },
+        "issuetype": {
+          "name": "Story",
+          "id": "10001"
+        },
+        "priority": {
+          "name": "High",
+          "id": "2"
+        },
+        "assignee": {
+          "accountId": "5b10a2844c20165700ede21g",
+          "displayName": "Example Developer"
+        },
+        "updated": "2024-05-01T10:15:30.000+0000",
+        "project": {
+          "id": "10000",
+          "key": "EX",
+          "name": "Example"
+        }
+      }
+    }
+  ],
+  "nextPageToken": "page-token-2",
+  "isLast": false
+}

@@ -1,0 +1,14 @@
+{
+  "id": 9001,
+  "iid": 42,
+  "title": "Add login flow",
+  "description": "Implements login.",
+  "state": "opened",
+  "source_branch": "feature/login",
+  "target_branch": "main",
+  "author": {
+    "id": 5,
+    "username": "example-dev",
+    "name": "Example Developer"
+  }
+}

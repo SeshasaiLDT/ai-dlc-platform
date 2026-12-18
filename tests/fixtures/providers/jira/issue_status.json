@@ -1,0 +1,12 @@
+{
+  "id": "10001",
+  "key": "EX-7",
+  "fields": {
+    "status": {
+      "name": "In Progress"
+    },
+    "project": {
+      "key": "EX"
+    }
+  }
+}

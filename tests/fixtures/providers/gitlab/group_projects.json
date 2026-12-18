@@ -1,0 +1,44 @@
+[
+  {
+    "id": 2001,
+    "name": "Billing",
+    "path": "billing",
+    "namespace": {
+      "full_path": "example-org"
+    },
+    "permissions": {
+      "project_access": null,
+      "group_access": {
+        "access_level": 40
+      }
+    }
+  },
+  {
+    "id": 2002,
+    "name": "Billing Docs",
+    "path": "billing-docs",
+    "namespace": {
+      "full_path": "example-org"
+    },
+    "permissions": {
+      "project_access": {
+        "access_level": 20
+      },
+      "group_access": null
+    }
+  },
+  {
+    "id": 2003,
+    "name": "Nested",
+    "path": "nested",
+    "namespace": {
+      "full_path": "example-org/platform"
+    },
+    "permissions": {
+      "project_access": null,
+      "group_access": {
+        "access_level": 40
+      }
+    }
+  }
+]

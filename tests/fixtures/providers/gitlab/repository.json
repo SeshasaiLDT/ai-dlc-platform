@@ -1,0 +1,8 @@
+{
+  "id": 2001,
+  "name": "Billing",
+  "path": "billing",
+  "path_with_namespace": "example-org/billing",
+  "default_branch": "main",
+  "archived": false
+}

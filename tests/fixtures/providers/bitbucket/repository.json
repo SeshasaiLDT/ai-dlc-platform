@@ -1,0 +1,15 @@
+{
+  "type": "repository",
+  "uuid": "{00000000-0000-0000-0000-000000000001}",
+  "name": "Billing",
+  "slug": "billing",
+  "full_name": "example-org/billing",
+  "is_private": true,
+  "mainbranch": {
+    "type": "branch",
+    "name": "main"
+  },
+  "workspace": {
+    "slug": "example-org"
+  }
+}

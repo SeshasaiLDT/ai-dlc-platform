@@ -1,0 +1,21 @@
+{
+  "number": 42,
+  "state": "open",
+  "title": "Add login flow",
+  "body": "Implements login.",
+  "user": {
+    "login": "example-dev",
+    "id": 101,
+    "type": "User"
+  },
+  "merged": false,
+  "merged_at": null,
+  "head": {
+    "ref": "feature/login",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "base": {
+    "ref": "main",
+    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}

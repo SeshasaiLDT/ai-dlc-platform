@@ -1,0 +1,36 @@
+[
+  {
+    "id": 1001,
+    "name": "billing",
+    "full_name": "example-org/billing",
+    "owner": {
+      "login": "example-org"
+    },
+    "permissions": {
+      "admin": false,
+      "push": true,
+      "pull": true
+    }
+  },
+  {
+    "id": 1002,
+    "name": "billing-docs",
+    "full_name": "example-org/billing-docs",
+    "owner": {
+      "login": "example-org"
+    },
+    "permissions": {
+      "admin": false,
+      "push": false,
+      "pull": true
+    }
+  },
+  {
+    "id": 1003,
+    "name": "web",
+    "full_name": "example-org/web",
+    "owner": {
+      "login": "example-org"
+    }
+  }
+]

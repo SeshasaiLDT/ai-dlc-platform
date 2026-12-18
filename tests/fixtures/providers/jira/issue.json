@@ -1,0 +1,126 @@
+{
+  "id": "10001",
+  "key": "EX-7",
+  "self": "https://jira.invalid/rest/api/3/issue/10001",
+  "fields": {
+    "summary": "Add login flow",
+    "status": {
+      "name": "In Progress",
+      "id": "3"
+    },
+    "issuetype": {
+      "name": "Story",
+      "id": "10001"
+    },
+    "priority": {
+      "name": "High",
+      "id": "2"
+    },
+    "assignee": {
+      "accountId": "5b10a2844c20165700ede21g",
+      "displayName": "Example Developer"
+    },
+    "updated": "2024-05-01T10:15:30.000+0000",
+    "project": {
+      "id": "10000",
+      "key": "EX",
+      "name": "Example"
+    },
+    "labels": [
+      "auth",
+      "login"
+    ],
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "heading",
+          "attrs": {
+            "level": 2
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "Goal"
+            }
+          ]
+        },
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "Users sign in with "
+            },
+            {
+              "type": "text",
+              "text": "SSO",
+              "marks": [
+                {
+                  "type": "strong"
+                }
+              ]
+            },
+            {
+              "type": "hardBreak"
+            },
+            {
+              "type": "text",
+              "text": "Owner: "
+            },
+            {
+              "type": "mention",
+              "attrs": {
+                "id": "5b10",
+                "text": "@Example Developer"
+              }
+            }
+          ]
+        },
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep sessions short"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "issuelinks": [
+      {
+        "id": "1",
+        "type": {
+          "name": "Blocks"
+        },
+        "outwardIssue": {
+          "key": "EX-9",
+          "fields": {
+            "summary": "x"
+          }
+        }
+      },
+      {
+        "id": "2",
+        "type": {
+          "name": "Relates"
+        },
+        "inwardIssue": {
+          "key": "EX-3"
+        }
+      }
+    ]
+  }
+}

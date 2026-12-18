@@ -1,0 +1,46 @@
+{
+  "commit": {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "commits": [
+    {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "compare_timeout": false,
+  "compare_same_ref": false,
+  "diffs": [
+    {
+      "old_path": "src/login.py",
+      "new_path": "src/login.py",
+      "new_file": true,
+      "renamed_file": false,
+      "deleted_file": false,
+      "diff": "@@ -0,0 +1,2 @@\n+def login():\n+    return True\n"
+    },
+    {
+      "old_path": "README.md",
+      "new_path": "README.md",
+      "new_file": false,
+      "renamed_file": false,
+      "deleted_file": false,
+      "diff": "@@ -1 +1 @@\n-old\n+new\n"
+    },
+    {
+      "old_path": "docs/old.md",
+      "new_path": "docs/old.md",
+      "new_file": false,
+      "renamed_file": false,
+      "deleted_file": true,
+      "diff": "@@ -1,2 +0,0 @@\n-one\n-two\n"
+    },
+    {
+      "old_path": "src/authn.py",
+      "new_path": "src/auth.py",
+      "new_file": false,
+      "renamed_file": true,
+      "deleted_file": false,
+      "diff": ""
+    }
+  ]
+}
