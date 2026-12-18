@@ -225,11 +225,12 @@ MINIMUM_GIT = (2, 37)
 
 def pinned_addresses(host: str, addresses: list[str]) -> str:
     """``http.curloptResolve`` value: libcurl is told the addresses of ``host`` and never asks
-    DNS. ``+`` keeps the entry for the life of the process, so it cannot expire mid-clone and
-    fall back to a lookup. IPv6 addresses are bracketed. TLS is still negotiated for, and the
-    certificate verified against, ``host``."""
+    DNS. The entry has no ``+`` prefix: libcurl's CURLOPT_RESOLVE makes a ``+`` entry expire
+    with the DNS cache's timeout, while an unprefixed entry is permanent for the life of the
+    cache, so it cannot lapse mid-clone and fall back to a lookup. IPv6 addresses are
+    bracketed. TLS is still negotiated for, and the certificate verified against, ``host``."""
     formatted = ",".join(f"[{item}]" if ":" in item else item for item in addresses)
-    return f"+{host}:443:{formatted}"
+    return f"{host}:443:{formatted}"
 
 
 def git_options(

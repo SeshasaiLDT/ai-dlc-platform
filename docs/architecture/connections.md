@@ -254,7 +254,7 @@ HTTPS only, with redirects, hooks and submodules off and pushing disabled.
 Git does not do its own DNS lookup. The clone host is resolved once, in the platform, under
 the policy the provider API client uses (every address must be public, port 443 only; an
 answer that mixes public and internal addresses is refused whole), and Git is told to connect
-to exactly those addresses (`http.curloptResolve`, Git 2.37 or newer; TLS still verifies the
+to exactly those addresses (`http.curloptResolve`, Git 2.37 or newer, as a permanent entry without libcurl's expiring `+` prefix; TLS still verifies the
 certificate against the host name). A name that later resolves to an internal address
 (rebinding) therefore changes nothing for that clone, and the next clone is a new decision.
 The materializer reads `git --version` before the first clone and refuses a Git that would

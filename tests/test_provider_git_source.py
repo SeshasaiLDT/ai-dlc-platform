@@ -279,7 +279,7 @@ def test_clone_invocation_is_exact_and_carries_no_credential(tmp_path, caplog):
         "git",
         # Git is told where the host is, so it does no lookup of its own.
         "-c",
-        f"http.curloptResolve=+github.com:443:{PUBLIC}",
+        f"http.curloptResolve=github.com:443:{PUBLIC}",
         "-c",
         "credential.helper=",
         "-c",
@@ -736,7 +736,10 @@ SELF_HOSTED = "https://git.corp.example/api/v3"
 def pin_of(call):
     values = [a for a in call.argv if a.startswith("http.curloptResolve=")]
     assert len(values) == 1
-    return values[0].split("=", 1)[1]
+    pin = values[0].split("=", 1)[1]
+    # libcurl: a "+" prefix makes the entry expire; the pin must be permanent for the clone.
+    assert not pin.startswith("+") and not pin.startswith("-")
+    return pin
 
 
 @pytest.mark.parametrize("provider", ["github", "gitlab", "bitbucket"])
@@ -755,7 +758,7 @@ def test_a_public_repository_is_cloned_from_the_validated_address(tmp_path, prov
     world.run(git, binding(GitProvider(provider)), resolve=dns)
     assert asked == [(GIT_HOST[provider], 443)]  # resolved once, here
     (call,) = git.calls
-    assert pin_of(call) == f"+{GIT_HOST[provider]}:443:{PUBLIC}"
+    assert pin_of(call) == f"{GIT_HOST[provider]}:443:{PUBLIC}"
     # Credential, redirect and protocol restrictions are unchanged.
     for setting in ("http.followRedirects=false", "protocol.allow=never", "core.askPass="):
         assert setting in call.argv
@@ -784,7 +787,7 @@ def test_an_approved_self_hosted_endpoint_is_cloned_from_its_validated_addresses
         git, resolve=dns, url_builder=lambda e, b: "https://git.corp.example/acme/billing.git"
     )
     assert asked == ["git.corp.example"]
-    assert pin_of(git.calls[0]) == "+git.corp.example:443:104.18.32.7,[2606:4700::6812:2007]"
+    assert pin_of(git.calls[0]) == "git.corp.example:443:104.18.32.7,[2606:4700::6812:2007]"
 
 
 @pytest.mark.parametrize(
@@ -844,7 +847,7 @@ def test_dns_rebinding_cannot_change_where_git_connects(tmp_path):
 
     world.run(git, resolve=rebinding)
     assert lookups == ["github.com"]  # one lookup in total, before Git starts
-    assert pin_of(git.calls[0]) == f"+github.com:443:{PUBLIC}"
+    assert pin_of(git.calls[0]) == f"github.com:443:{PUBLIC}"
     assert "169.254.169.254" not in " ".join(git.calls[0].argv)
     # The next clone is a new decision under the new answer: refused.
     (tmp_path / "second").mkdir()
@@ -868,8 +871,8 @@ def test_a_rotated_credential_retry_is_pinned_again_to_a_fresh_validation(tmp_pa
     addresses = iter([[PUBLIC], ["104.18.32.7"]])
     world.run(git, resolve=lambda host, port: next(addresses))
     assert [pin_of(call) for call in git.calls] == [
-        f"+github.com:443:{PUBLIC}",
-        "+github.com:443:104.18.32.7",
+        f"github.com:443:{PUBLIC}",
+        "github.com:443:104.18.32.7",
     ]
 
 
@@ -918,9 +921,9 @@ def test_the_agent_images_git_floor_is_the_one_the_code_requires():
 
 
 def test_pinned_addresses_format():
-    assert pinned_addresses("a.example.com", ["1.2.3.4"]) == "+a.example.com:443:1.2.3.4"
+    assert pinned_addresses("a.example.com", ["1.2.3.4"]) == "a.example.com:443:1.2.3.4"
     assert pinned_addresses("a.example.com", ["1.2.3.4", "2606:4700::1"]) == (
-        "+a.example.com:443:1.2.3.4,[2606:4700::1]"
+        "a.example.com:443:1.2.3.4,[2606:4700::1]"
     )
 
 
@@ -977,9 +980,32 @@ def test_real_git_connects_to_the_pinned_address_and_does_no_lookup_of_its_own(t
     try:
         unpinned = ls()
         assert unpinned.returncode != 0 and Recorder.seen == []  # .invalid never resolves
-        pinned = ls("-c", f"http.curloptResolve=+pinned.invalid:{port}:127.0.0.1")
+        pinned = ls("-c", f"http.curloptResolve=pinned.invalid:{port}:127.0.0.1")
         assert pinned.returncode != 0  # the server answers 404, but it was reached
         assert Recorder.seen and set(Recorder.seen) == {f"pinned.invalid:{port}"}
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_the_pin_is_a_permanent_libcurl_entry_never_an_expiring_one():
+    for addresses in (["1.2.3.4"], ["1.2.3.4", "2606:4700::1"]):
+        pin = pinned_addresses("a.example.com", addresses)
+        assert pin.startswith("a.example.com:443:")
+        assert "+" not in pin and not pin.startswith("-")
+    assert "``+``" in pinned_addresses.__doc__ and "permanent" in pinned_addresses.__doc__
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab", "bitbucket"])
+def test_no_clone_invocation_carries_an_expiring_resolve_entry(tmp_path, provider):
+    world = World(
+        tmp_path,
+        provider=provider,
+        hosts=["api.github.com", "gitlab.com", "api.bitbucket.org", "github.com", "bitbucket.org"],
+    )
+    git = FakeGit()
+    world.run(git, binding(GitProvider(provider)))
+    assert [a for a in git.calls[0].argv if "curloptResolve" in a] == [
+        f"http.curloptResolve={GIT_HOST[provider]}:443:{PUBLIC}"
+    ]
+    assert not any(a.startswith("http.curloptResolve=+") for a in git.calls[0].argv)
