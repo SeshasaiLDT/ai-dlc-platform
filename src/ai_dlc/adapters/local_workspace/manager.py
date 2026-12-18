@@ -1,5 +1,6 @@
 """Task-scoped temporary workspaces sourced from trusted local mirrors."""
 
+import inspect
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -7,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
+from typing import Protocol
 
 from ai_dlc.application.local_workspace.models import (
     WorkspaceKey,
@@ -19,6 +21,31 @@ from ai_dlc.application.resource_bindings import GitRepositoryBinding
 from ai_dlc.domain.initiative.enums import GitProvider
 
 from .process import SafeProcessRunner
+
+
+class WorkspaceMaterializer(Protocol):
+    """Puts the bound repository at ``destination``.
+
+    A source that needs the initiative (to read a connection offered to it) declares a
+    keyword parameter ``initiative_id``; the manager then passes the workspace key's.
+    """
+
+    def materialize(
+        self,
+        binding: GitRepositoryBinding,
+        destination: Path,
+        home: Path,
+        default_branch: str,
+        timeout_seconds: float,
+    ) -> None: ...
+
+
+def _accepts_initiative(materializer: WorkspaceMaterializer) -> bool:
+    try:
+        parameters = inspect.signature(materializer.materialize).parameters
+    except (TypeError, ValueError):
+        return False
+    return "initiative_id" in parameters
 
 
 class LocalMirrorMaterializer:
@@ -70,9 +97,10 @@ class LocalMirrorMaterializer:
 
 
 class TemporaryWorkspaceManager:
-    def __init__(self, base_root: Path, materializer: LocalMirrorMaterializer) -> None:
+    def __init__(self, base_root: Path, materializer: WorkspaceMaterializer) -> None:
         self._base = base_root.resolve(strict=True)
         self._materializer = materializer
+        self._scoped = _accepts_initiative(materializer)
         self._records: dict[WorkspaceKey, WorkspaceRecord] = {}
         self._lock = RLock()
 
@@ -98,7 +126,10 @@ class TemporaryWorkspaceManager:
             home.mkdir(mode=0o700)
             root = container / "repo"
             try:
-                self._materializer.materialize(binding, root, home, default_branch, timeout_seconds)
+                scope = {"initiative_id": key.initiative_id} if self._scoped else {}
+                self._materializer.materialize(
+                    binding, root, home, default_branch, timeout_seconds, **scope
+                )
                 record = WorkspaceRecord(
                     key,
                     owner_id,

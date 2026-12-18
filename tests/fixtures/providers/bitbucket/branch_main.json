@@ -1,0 +1,8 @@
+{
+  "type": "branch",
+  "name": "main",
+  "target": {
+    "type": "commit",
+    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}

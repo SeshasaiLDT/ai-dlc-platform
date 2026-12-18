@@ -42,13 +42,15 @@ class InitiativeRegistry:
         self._event_sink = event_sink
         self._clock = clock
 
-    def create(self, profile: InitiativeProfile) -> RegisteredInitiative:
+    def create(self, profile: InitiativeProfile, *, insert=None) -> RegisteredInitiative:
+        """``insert(registered, revision)`` replaces the repository write for a caller that
+        must commit the registration together with something else (onboarding)."""
         now = self._now()
         registered = RegisteredInitiative(profile, InitiativeStatus.ACTIVE, now, now)
         revision = ConfigurationRevision(
             profile.initiative.id, 1, profile, now, ConfigurationRevisionReason.CREATED
         )
-        self._repository.insert_with_revision(registered, revision)
+        (insert or self._repository.insert_with_revision)(registered, revision)
         self._emit(RegistryEventType.INITIATIVE_CREATED, registered, before=None)
         return registered
 

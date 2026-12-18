@@ -9,6 +9,7 @@ from support.console import (
     OWNER,
     PEER,
     REVIEWER,
+    ROOT,
     STRANGER,
     VIEWER,
     ConsoleWorld,
@@ -18,10 +19,13 @@ from ai_dlc.application.console.access import AccessRequest
 from ai_dlc.application.console.admin import (
     ActivateConfiguration,
     InitiativeRef,
+    OnboardInitiative,
     ProfileChange,
     SetMembership,
 )
 from ai_dlc.application.console.errors import ConsoleError
+from ai_dlc.application.initiatives.errors import InitiativeNotFoundError
+from ai_dlc.domain.identity import Principal
 
 
 @pytest.fixture
@@ -221,3 +225,79 @@ def test_revoking_access_takes_effect_on_the_next_request(world):
     assert code(world.services.access.get, AccessRequest(initiative_id=ALPHA), PEER) == (
         "authorization_failed"
     )
+
+
+# -- onboarding ----------------------------------------------------------------------------
+
+
+def gamma(world, **changes):
+    document = world.initiatives.get(ALPHA).profile.model_dump(mode="json")
+    document["initiative"] = {**document["initiative"], "id": "gamma", "name": "Gamma"}
+    return OnboardInitiative(
+        **{
+            "initiative_id": "gamma",
+            "profile": document,
+            "administrator_id": "gamma-admin",
+            **changes,
+        }
+    )
+
+
+def test_a_platform_administrator_onboards_an_initiative_and_its_first_administrator(world):
+    admin = world.services.administration
+    preview = admin.onboard(gamma(world, dry_run=True), ROOT)
+    assert (preview.valid, preview.created) == (True, False)
+    with pytest.raises(InitiativeNotFoundError):
+        world.initiatives.get("gamma")
+
+    result = admin.onboard(gamma(world), ROOT)
+    assert (result.created, result.revision, result.audit_recorded) == (True, 1, True)
+    newcomer = Principal("gamma-admin", "test")
+    # The named administrator, and nobody else, now runs the initiative.
+    assert admin.get(InitiativeRef(initiative_id="gamma"), newcomer).revision == 1
+    assert code(admin.get, InitiativeRef(initiative_id="gamma"), ADMIN) == "authorization_failed"
+    assert code(admin.get, InitiativeRef(initiative_id="gamma"), ROOT) == "authorization_failed"
+    assert {a for a, _ in world.audit_actions("initiative", "gamma", None)} == {
+        "initiative.onboarding_requested",
+        "initiative.onboarded",
+    }
+    assert code(admin.onboard, gamma(world, administrator_id="someone-else"), ROOT) == (
+        "initiative_exists"
+    )
+
+
+def test_onboarding_is_refused_to_everyone_else_and_never_replaces_an_initiative(world):
+    admin = world.services.administration
+    assert code(admin.onboard, gamma(world), ADMIN) == "authorization_failed"
+    assert code(admin.onboard, gamma(world), OWNER) == "authorization_failed"
+    existing = world.initiatives.get(ALPHA).profile.model_dump(mode="json")
+    assert (
+        code(
+            admin.onboard,
+            OnboardInitiative(initiative_id=ALPHA, profile=existing, administrator_id="mallory"),
+            ROOT,
+        )
+        == "initiative_exists"
+    )
+    invalid = gamma(world)
+    broken = admin.onboard(
+        invalid.model_copy(update={"profile": {**invalid.profile, "initiative": {"id": "gamma"}}}),
+        ROOT,
+    )
+    assert (broken.valid, broken.created) == (False, False)
+    assert broken.findings and broken.findings[0].code == "invalid_profile"
+    assert world.audit_actions("initiative", "gamma", None) == []
+
+
+def test_repeating_a_completed_onboarding_succeeds_without_writing_anything(world):
+    admin = world.services.administration
+    assert admin.onboard(gamma(world), ROOT).created is True
+    before = world.audit_actions("initiative", "gamma", None)
+    again = admin.onboard(gamma(world), ROOT)
+    assert (again.created, again.revision, again.administrator_id) == (True, 1, "gamma-admin")
+    assert world.audit_actions("initiative", "gamma", None) == before
+    # Anything different is not a repeat: it is refused and nothing changes.
+    assert code(admin.onboard, gamma(world, administrator_id="mallory"), ROOT) == (
+        "initiative_exists"
+    )
+    assert world.memberships.find_membership("mallory", "gamma") is None

@@ -347,6 +347,60 @@ def test_the_control_plane_is_composed_without_any_secret_store():
     assert "secretsmanager" not in inspect.getsource(lambda_entry)
 
 
+@pytest.mark.parametrize("store", [None, "seed", "dynamodb"])
+def test_the_control_plane_builds_no_secret_client_in_any_configuration_mode(monkeypatch, store):
+    """Administering connections does not change this: validation runs in its own function."""
+    from ai_dlc.deployment import lambda_entry
+
+    asked: list[tuple[str, ...]] = []
+
+    class Stop(Exception):
+        pass
+
+    def clients(region, *names):
+        asked.append(names)
+        raise Stop
+
+    monkeypatch.setattr(lambda_entry, "boto_clients", clients)
+    environ = {
+        "AIDLC_DEPLOY_ENVIRONMENT": "staging",
+        "AIDLC_DEPLOY_BUILD_ID": "b1",
+        "AIDLC_DEPLOY_REGION": "us-east-1",
+        "AIDLC_DEPLOY_TABLE_NAME": "aidlc-staging",
+        "AIDLC_DEPLOY_PAYLOAD_BUCKET": "payloads",
+        "AIDLC_DEPLOY_ARTIFACT_BUCKETS": '{"artifacts": "artifacts"}',
+        "AIDLC_DEPLOY_OIDC_ISSUER": "https://idp.staging.test/pool",
+        "AIDLC_DEPLOY_OIDC_JWKS_URI": "https://idp.staging.test/pool/.well-known/jwks.json",
+        "AIDLC_DEPLOY_OIDC_AUDIENCES": "client",
+        "AIDLC_DEPLOY_SEED_URI": "s3://config/seed/staging.json",
+        "AIDLC_DEPLOY_AGENT_ENDPOINTS": "{}",
+        **({} if store is None else {"AIDLC_DEPLOY_CONFIGURATION_STORE": store}),
+    }
+    monkeypatch.setattr(lambda_entry.os, "environ", environ)
+    with pytest.raises(Stop):
+        lambda_entry._build()
+    assert "secretsmanager" not in asked[0]
+
+
+def test_connection_administration_never_reads_a_secret_in_the_control_plane():
+    """The store the control plane is given refuses every read, and the modules that make up
+    connection administration contain no secret read to refuse."""
+    import inspect
+
+    from ai_dlc.application.console import connections
+    from ai_dlc.application.secrets import SecretAccessDeniedError
+    from ai_dlc.deployment import control_plane
+
+    with pytest.raises(SecretAccessDeniedError):
+        control_plane.NoSecretAccess().get("aidlc/staging/connections/jira/anything")
+    source = inspect.getsource(connections)
+    for read in (".resolve(", ".resolve_for(", ".with_rotation(", ".reveal("):
+        assert read not in source, read
+    plane = inspect.getsource(control_plane)
+    assert "platform.secrets(" not in plane and "SecretsManagerStore" not in plane
+    assert "attach_live_probes" not in plane and "PgVectorProbe" not in plane
+
+
 # -- nothing secret-shaped is committed -----------------------------------------------------------
 
 _SECRET_PATTERNS = {

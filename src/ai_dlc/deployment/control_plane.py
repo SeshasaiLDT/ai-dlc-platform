@@ -5,10 +5,19 @@ workspaces, sessions, tasks, planning, durable execution and recovery, artifacts
 metrics and the audit view, all on the shared DynamoDB table and S3 buckets, and the
 orchestrator's A2A calls to the hosted agents.
 
-What is deliberately not wired, so the host answers ``503 <service>_not_configured`` instead of
-pretending: initiative and membership administration and approval review. Their stores are
-process-local today (see ``seed.py``); changing them in one Lambda environment would change
-nothing anywhere else.
+Configuration has two modes (``AIDLC_DEPLOY_CONFIGURATION_STORE``):
+
+* ``seed`` (default): initiatives, memberships, bindings and model deployments are read-only,
+  from the seed. Administration, connections and model configuration answer
+  ``503 <service>_not_configured`` instead of pretending: changing a process-local store in one
+  Lambda environment would change nothing anywhere else.
+* ``dynamodb``: they are durable in the operational table and administered through the
+  console: initiative configuration and memberships, connections and their assignments, and
+  model deployments. Connection checks call the providers and read connection secrets, so
+  this mode needs the Secrets Manager client and outbound HTTPS to the approved hosts.
+
+Approval review is wired in ``dynamodb`` mode, over the durable approval store the Gateway
+target functions enforce (``approvals.py``). In ``seed`` mode it answers 503.
 """
 
 from __future__ import annotations
@@ -22,17 +31,26 @@ from time import monotonic
 from a2a.client import ClientCallContext
 
 from ai_dlc.adapters.agent_registry.in_memory import InMemoryAgentRegistryRepository
+from ai_dlc.adapters.connections.lambda_checker import LambdaConnectionChecker
+from ai_dlc.adapters.model_registry.bedrock_inventory import BedrockModelInventory
+from ai_dlc.adapters.onboarding import DynamoDbOnboardingStore
 from ai_dlc.adapters.orchestrator.host import Dependencies, RuntimeApp
 from ai_dlc.application.agent_registry import AgentRegistry
 from ai_dlc.application.agent_registry.models import AgentHealth
+from ai_dlc.application.audit.trail import AuditingApprovalRepository
 from ai_dlc.application.capability_agents.catalog import capability_manifest
+from ai_dlc.application.console.connections import RetrievalView
+from ai_dlc.application.console.status import DeploymentFacts
 from ai_dlc.application.observability.logs import SpanLogSink
 from ai_dlc.application.observability.metrics import EmfMetricSink
 from ai_dlc.application.orchestrator.service import Orchestrator, a2a_transport
+from ai_dlc.application.resource_bindings import ResourceType
 from ai_dlc.application.routing import DeterministicRouter
+from ai_dlc.application.secrets import ConnectionSecrets, SecretAccessDeniedError
 from ai_dlc.composition.console import build_console_services
 from ai_dlc.composition.operational import build_operational_state
 
+from .approvals import approval_repository, approval_service
 from .platform import Platform
 
 #: The caller's own bearer token for the request being served. Set by ``BearerScope`` from the
@@ -119,7 +137,99 @@ class BearerScope:
             _BEARER.reset(token)
 
 
-def build_control_plane(platform: Platform, *, client_factory=None, probe=None) -> BearerScope:
+def lambda_checker(platform: Platform) -> LambdaConnectionChecker | None:
+    """Validation is done by the dedicated functions; this workload only invokes them."""
+    config, clients = platform.config, platform.clients
+    if clients.lambda_ is None or not (config.connection_validator or config.knowledge_validator):
+        return None
+    connections, catalog = platform.connections, platform.connection_catalog
+
+    def function_for(connection_id: str) -> str | None:
+        connection = connections.find(connection_id)
+        descriptor = None if connection is None else catalog.find(connection.provider_id)
+        if descriptor is None:
+            return config.connection_validator or config.knowledge_validator
+        if descriptor.resource_type is ResourceType.KNOWLEDGE:
+            return config.knowledge_validator
+        return config.connection_validator
+
+    return LambdaConnectionChecker(clients.lambda_, function_for)
+
+
+def deployment_facts(platform: Platform, *, checker_wired: bool, approvals: bool):
+    """What this deployment was composed with, for ``platform.status``. Configuration only:
+    it says a workload is wired, not that a provider is reachable."""
+    config = platform.config
+    missing = {}
+    if not (checker_wired and config.connection_validator):
+        missing["connection_validation"] = "validator_not_deployed"
+    if not (checker_wired and config.knowledge_validator):
+        missing["knowledge_validation"] = "validator_not_deployed"
+    if not config.gateway_connected:
+        missing["enterprise_gateway"] = "gateway_not_configured"
+    if not approvals:
+        missing["durable_approvals"] = "approvals_not_durable"
+    if platform.clients.bedrock is None:
+        missing["model_inventory"] = "inventory_not_configured"
+    return DeploymentFacts(
+        configuration_store=config.configuration_store,
+        unavailable=missing,
+        gateway_targets=frozenset(config.gateway_targets),
+    )
+
+
+class NoSecretAccess:
+    """The control plane's secret store: there is none. Any read is refused."""
+
+    def get(self, name: str):
+        raise SecretAccessDeniedError
+
+
+def connection_services(platform: Platform, state, *, connection_checker=None) -> dict:
+    """Connection and model administration, only over durable, shared configuration.
+
+    No secret store is involved. The control plane derives the one valid secret name for a
+    connection and never reads it; live checks go to ``connection_checker``.
+    """
+    config, clients = platform.config, platform.clients
+    if platform.connections is None:
+        return {}
+    catalog = platform.connection_catalog
+    checker = connection_checker or lambda_checker(platform)
+    settings = config.retrieval_settings
+    return dict(
+        connections=platform.connections,
+        connection_catalog=catalog,
+        # Names only. This store refuses every read, so a mistake here cannot leak a secret.
+        connection_secrets=ConnectionSecrets(
+            NoSecretAccess(), environment=config.environment, prefix=config.secret_prefix
+        ),
+        connection_checker=checker,
+        deployment_facts=deployment_facts(
+            platform, checker_wired=checker is not None, approvals=True
+        ),
+        onboarding_store=DynamoDbOnboardingStore(clients.dynamodb, config.table_name),
+        bindings=platform.bindings,
+        retrieval=RetrievalView(
+            mode=config.retrieval_mode,
+            reranking=config.rerank_model_arn is not None,
+            embedding_profile=config.embedding_profile,
+            embedding_dimensions=config.embedding_dimensions,
+            candidates_per_leg=settings.candidates_per_leg,
+            rerank_candidates=settings.rerank_candidates,
+        ),
+        model_admin=platform.model_admin,
+        model_reader=platform.model_registry,
+        model_inventory=BedrockModelInventory(clients.bedrock, region=config.region)
+        if clients.bedrock is not None
+        else None,
+        audit_store=state.audit.store,
+    )
+
+
+def build_control_plane(
+    platform: Platform, *, client_factory=None, probe=None, connection_checker=None
+) -> BearerScope:
     config, clients = platform.config, platform.clients
     registry = AgentRegistry(InMemoryAgentRegistryRepository())
     agents = {}
@@ -138,11 +248,15 @@ def build_control_plane(platform: Platform, *, client_factory=None, probe=None) 
         a2a_transport(client_factory=client_factory, call_context_factory=outbound_call_context),
         timeout_seconds=840,
     )
+    # Approvals are durable with durable configuration: the record a reviewer decides here
+    # is the one the Gateway target functions check.
+    approvals = approval_repository(platform) if platform.connections is not None else None
     state = build_operational_state(
         dynamodb_client=clients.dynamodb,
         table_name=config.table_name,
         contexts=platform.contexts,
         authorization=platform.authorization,
+        approvals=approvals,
         registry=registry,
         orchestrator=orchestrator,
         s3_client=clients.s3,
@@ -165,6 +279,17 @@ def build_control_plane(platform: Platform, *, client_factory=None, probe=None) 
         workspaces=state.workspaces,
         artifacts=state.artifacts,
         audit=state.audit,
+        **(
+            {}
+            if approvals is None
+            else dict(
+                approval_repository=AuditingApprovalRepository(approvals, state.audit),
+                approvals=approval_service(
+                    platform, AuditingApprovalRepository(approvals, state.audit)
+                ),
+            )
+        ),
+        **connection_services(platform, state, connection_checker=connection_checker),
     )
     app = RuntimeApp(
         Dependencies(
@@ -182,6 +307,10 @@ def build_control_plane(platform: Platform, *, client_factory=None, probe=None) 
             routing=console.routing,
             approval_review=console.approval_review,
             administration=console.administration,
+            connections=console.connections,
+            models=console.models,
+            platform_audit=console.platform_audit,
+            status=console.status,
             tracer=state.tracer,
         )
     )

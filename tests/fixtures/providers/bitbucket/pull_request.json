@@ -1,0 +1,27 @@
+{
+  "type": "pullrequest",
+  "id": 42,
+  "title": "Add login flow",
+  "description": "Implements login.",
+  "state": "OPEN",
+  "author": {
+    "display_name": "Example Developer",
+    "nickname": "example-dev"
+  },
+  "source": {
+    "branch": {
+      "name": "feature/login"
+    },
+    "commit": {
+      "hash": "aaaaaaaaaaaa"
+    }
+  },
+  "destination": {
+    "branch": {
+      "name": "main"
+    },
+    "commit": {
+      "hash": "bbbbbbbbbbbb"
+    }
+  }
+}

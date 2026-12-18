@@ -1,0 +1,10 @@
+{
+  "name": "feature/login",
+  "commit": {
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "commit": {
+      "message": "Add login"
+    }
+  },
+  "protected": true
+}

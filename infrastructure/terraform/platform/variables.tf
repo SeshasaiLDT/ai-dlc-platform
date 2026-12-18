@@ -154,7 +154,11 @@ variable "connection_secrets" {
 }
 
 variable "agent_secret_types" {
-  description = "Binding types whose connection secrets each capability agent may read. Nothing else is readable."
+  description = <<-EOT
+    Binding types whose connection secrets each capability agent may read. Nothing else is
+    readable. Add "git-repository" to a capability (normally implementation) for it to clone
+    bound repositories into a workspace with the connection's credential.
+  EOT
   type        = map(list(string))
   default = {
     investigation  = ["knowledge"]
@@ -162,6 +166,55 @@ variable "agent_secret_types" {
     code_analysis  = ["knowledge"]
     implementation = ["knowledge"]
     verification   = ["knowledge"]
+  }
+}
+
+# -- administered configuration ------------------------------------------------------------------
+
+variable "configuration_store" {
+  description = <<-EOT
+    Where initiatives, memberships, Resource Bindings, connections and model deployments live.
+    "seed": read-only, from the seed file (administration, connections and model configuration
+    answer 503). "dynamodb": durable in the operational table and administered through the
+    console; the seed then only creates records that do not exist yet.
+  EOT
+  type        = string
+  default     = "seed"
+
+  validation {
+    condition     = contains(["seed", "dynamodb"], var.configuration_store)
+    error_message = "configuration_store is seed or dynamodb."
+  }
+}
+
+variable "platform_admins" {
+  description = <<-EOT
+    Identity-provider subject IDs (the token's sub claim) of the first platform administrators.
+    This is the explicit administrator bootstrap: nobody else can add connections, register
+    model deployments or onboard an initiative. Required with configuration_store = "dynamodb".
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.platform_admins) <= 20 && alltrue([for subject in var.platform_admins : can(regex("^[^\\s,]{1,256}$", subject))])
+    error_message = "At most 20 subject IDs, without spaces or commas."
+  }
+}
+
+variable "connection_hosts" {
+  description = <<-EOT
+    DNS names (or parent domains) a connection's URL may point at, for example
+    ["github.corp.example"]. Each provider's own service (api.github.com, gitlab.com,
+    api.bitbucket.org, <tenant>.atlassian.net, <tenant>.service-now.com) is always allowed for
+    that provider; list only self-hosted instances here. Any other host is refused.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for host in var.connection_hosts : can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", host))])
+    error_message = "Hosts are lowercase DNS names, not URLs."
   }
 }
 
@@ -394,19 +447,24 @@ variable "log_retention_days" {
   default = 30
 }
 
-variable "enterprise_gateway" {
+variable "enterprise_tools_enabled" {
   description = <<-EOT
-    Deploy the existing AgentCore Gateway CloudFormation stack. Requires the three governed
-    target Lambda functions, which are not part of this repository yet; leave null until then.
+    Deploy the AgentCore Gateway, its Jira, ServiceNow and Git target functions and the
+    one-use invocation table, and connect the agent runtimes to them. Needs
+    configuration_store = "dynamodb" and enable_nat_egress = true. Off, agents have no
+    enterprise tools and every such call fails closed.
   EOT
-  type = object({
-    runtime_role_name   = string
-    jira_function       = string
-    jira_role           = string
-    servicenow_function = string
-    servicenow_role     = string
-    git_function        = string
-    git_role            = string
-  })
-  default = null
+  type        = bool
+  default     = false
+}
+
+variable "enterprise_gateway_url" {
+  description = "The Gateway's MCP endpoint, if it differs from the one derived from its identifier."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.enterprise_gateway_url == null || can(regex("^https://", var.enterprise_gateway_url))
+    error_message = "The Gateway URL is an https:// URL."
+  }
 }

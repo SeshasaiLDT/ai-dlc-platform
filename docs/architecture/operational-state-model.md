@@ -152,6 +152,36 @@ holding the validated contract model. Attributes used by conditions or keys
 | Artifact approval | `INIT#i#ART#a` | `APPROVAL` | — | — |
 | Audit event | `INIT#i#AUDIT#<yyyymmdd>` | `<timestamp>#<event_id>` | — | `INIT#i#AUDITTARGET#<type>#<id>` / `<timestamp>#<event_id>` |
 
+### Configuration
+
+Present when `AIDLC_DEPLOY_CONFIGURATION_STORE=dynamodb`
+([connections](connections.md#persistence)). These items are platform or initiative
+*configuration*, not operational state, and share the table so one conditional-write and
+backup story covers both. Platform items use the `PLATFORM#` prefix and never carry an
+`initiative_id`, so no initiative-scoped query returns them.
+
+| Entity | `pk` | `sk` | Write condition |
+| --- | --- | --- | --- |
+| Initiative (current) | `INIT#i#CONFIG` | `META` | `revision` equals the expected revision |
+| Initiative configuration revision | `INIT#i#CONFIG` | `REV#<revision:012d>` | must not exist (immutable) |
+| Initiative directory entry | `PLATFORM#INITIATIVES` | `INIT#i` | written with the initiative, in one transaction; onboarding adds the first administrator's membership items to the same transaction |
+| Membership | `INIT#i#MEMBERS` | `MEMBER#<principal>` | `version` equals the expected version, or absent |
+| Membership by principal | `PLATFORM#PRINCIPAL#<principal>` | `MEMBERSHIP#i` | written with the membership, in one transaction |
+| Platform administrator | `PLATFORM#ADMINS` | `ADMIN#<principal>` | bootstrap subjects are configuration, not items |
+| Connection | `PLATFORM#CONNECTIONS` | `CONN#<connection_id>` | `revision` equals the expected revision, or absent |
+| Resource Binding | `PLATFORM#BINDINGS` | `BIND#<env>#i#<type>#<logical id>#` | `revision`, in a transaction with the guard |
+| Binding guard | `PLATFORM#BINDINGS` | `GUARD` | `version` equals the version read before validating isolation |
+| Model deployment | `PLATFORM#MODELS` | `MODEL#<deployment_id>` | `revision`, in a transaction with its audit item |
+| Model registry audit event | `PLATFORM#MODELAUDIT` | `<timestamp>#<deployment_id>#<revision:012d>` | must not exist |
+| Tool approval (current, versions, events) | `INIT#i#TOOLAPPROVAL#<approval>` | `META`, `VER#<version:012d>`, `EVT#<version:012d>` | a decision requires the current version and `pending` status; versions and events must not exist |
+| Pending tool approvals | `INIT#i#TOOLAPPROVALPENDING` | `APPROVAL#<approval>` | deleted in the decision's transaction |
+| Tool approval pointers (by ID, request key, principal) | `PLATFORM#TOOLAPPROVAL#...`, `PLATFORM#TOOLAPPROVALKEY#<sha256>`, `PLATFORM#PRINCIPAL#<principal>#TOOLAPPROVALS` | `META`, `REQUESTED#`/`DECIDED#<approval>` | pointers only: no approval content outside the initiative's partition |
+
+Resource Bindings share one partition on purpose: the cross-initiative isolation rules are
+checked against one consistent read, and the guard item makes "validate, then write" atomic
+across writers. Platform audit events (connections, model deployments, onboarding) use the
+audit keys above with the platform scope in place of `INIT#i`.
+
 Workspace, session, task and artifact IDs are generated as 32-character,
 lexicographically time-ordered identifiers (millisecond timestamp prefix plus
 random suffix), so a sort-key prefix query returns chronological order without

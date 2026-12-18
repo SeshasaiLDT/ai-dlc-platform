@@ -282,7 +282,15 @@ class PgVectorSearch:
         statement_timeout_ms: int = 10_000,
         lexical_timeout_ms: int = 3_000,
         lexical_max_terms: int = 32,
+        runtime=None,
     ) -> None:
+        # ``runtime``: a ConnectionRuntime. With one, every query (semantic and lexical) first
+        # asks it whether the knowledge connection is enabled, offered to the initiative and
+        # validated, and only then receives the secret. The connection record is read on
+        # every query, so disabling it stops the next one even while the secret is cached.
+        # Without one (a deployment whose configuration is the seed, which has no connection
+        # records) the secret's own initiative list is the only gate, as before.
+        self._runtime = runtime
         self._secrets, self._embedder, self._connect = secrets, embedder, connect
         self._iterative, self._timeout = iterative_scan, int(statement_timeout_ms)
         self._lexical_timeout, self._max_terms = int(lexical_timeout_ms), int(lexical_max_terms)
@@ -371,12 +379,21 @@ class PgVectorSearch:
         def use(secret: ConnectionSecret) -> list[tuple]:
             return self._run(secret, sql, parameters, **options)
 
-        rows = self._secrets.with_rotation(
-            ResourceType.KNOWLEDGE,
-            query.connection_alias,
-            initiative_id=self._initiative(query),
-            use=use,
-        )
+        if self._runtime is not None:
+            rows = self._runtime.use(
+                ResourceType.KNOWLEDGE,
+                query.connection_alias,
+                initiative_id=self._initiative(query),
+                write=False,
+                call=lambda _endpoint, secret: use(secret),
+            )
+        else:
+            rows = self._secrets.with_rotation(
+                ResourceType.KNOWLEDGE,
+                query.connection_alias,
+                initiative_id=self._initiative(query),
+                use=use,
+            )
         return [
             Hit(
                 text=row[0], score=float(row[1]), metadata=dict(zip(_COLUMNS, row[2:], strict=True))

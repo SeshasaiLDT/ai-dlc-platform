@@ -6,9 +6,9 @@
       "Type": "String",
       "AllowedPattern": "[a-z][a-z0-9-]*"
     },
-    "RuntimeRoleName": {
-      "Type": "String",
-      "Description": "Existing agent harness IAM role name"
+    "RuntimeRoleNames": {
+      "Type": "CommaDelimitedList",
+      "Description": "Existing agent runtime IAM role names, one per capability agent"
     },
     "JiraTargetFunctionName": {
       "Type": "String",
@@ -140,11 +140,9 @@
         "PolicyName": {
           "Fn::Sub": "aidlc-${Environment}-gateway-invoke"
         },
-        "Roles": [
-          {
-            "Ref": "RuntimeRoleName"
-          }
-        ],
+        "Roles": {
+          "Ref": "RuntimeRoleNames"
+        },
         "PolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [
@@ -172,11 +170,9 @@
         "PolicyName": {
           "Fn::Sub": "aidlc-${Environment}-invocation-write"
         },
-        "Roles": [
-          {
-            "Ref": "RuntimeRoleName"
-          }
-        ],
+        "Roles": {
+          "Ref": "RuntimeRoleNames"
+        },
         "PolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [

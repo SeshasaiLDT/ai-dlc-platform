@@ -8,6 +8,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
+# Workspace clones are pinned to addresses the platform validated (http.curloptResolve, Git
+# 2.37 or newer). An older Git would ignore the option and resolve the name itself, so the
+# build fails rather than ship one.
+RUN version="$(git --version | sed -E 's/^git version ([0-9]+\.[0-9]+).*/\1/')" \
+    && test "$(printf '2.37\n%s\n' "$version" | sort -V | head -n 1)" = "2.37"
+
 # The knowledge database presents a certificate from the Amazon RDS certificate authority,
 # which is not in the system trust store. Verification stays on; the trust store is extended.
 ADD --chmod=644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /tmp/rds-ca.pem

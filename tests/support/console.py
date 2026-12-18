@@ -16,9 +16,15 @@ from ai_dlc.adapters.authorization import (
     InMemoryAuthorizationAuditSink,
     InMemoryMembershipRepository,
 )
+from ai_dlc.adapters.authorization.dynamodb import DynamoDbMembershipRepository
+from ai_dlc.adapters.authorization.platform_admin_in_memory import (
+    InMemoryPlatformAdminRepository,
+)
 from ai_dlc.adapters.dynamodb.local import LocalDynamoDbClient
 from ai_dlc.adapters.dynamodb.schema import table_definition
 from ai_dlc.adapters.initiatives import InMemoryInitiativeRepository, InMemoryRegistryEventSink
+from ai_dlc.adapters.initiatives.dynamodb import DynamoDbInitiativeRepository
+from ai_dlc.adapters.onboarding import DynamoDbOnboardingStore, InMemoryOnboardingStore
 from ai_dlc.adapters.tool_policy import InMemoryToolPolicyAuditSink, InMemoryToolPolicyRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
 from ai_dlc.application.approval import ApprovalService
@@ -45,6 +51,7 @@ from ai_dlc.domain.identity import (
     ToolPermission,
 )
 from ai_dlc.domain.initiative import InitiativeProfile
+from support.connections import ConnectionParts
 from support.operational import TABLE, TickingClock
 
 
@@ -70,29 +77,38 @@ ADMIN = Principal("admin-user", "test")
 VIEWER = Principal("viewer-user", "test")
 BETA_ADMIN = Principal("beta-admin", "test")
 STRANGER = Principal("stranger-user", "test")
+# A platform administrator by trusted deployment configuration; a member of no initiative.
+ROOT = Principal("root-user", "test")
 NOW = datetime(2026, 12, 2, 9, tzinfo=UTC)
 
 
 class ConsoleWorld:
-    def __init__(self, profiles=(A, B)):
+    def __init__(self, profiles=(A, B), *, connection_stores=None, durable_configuration=False):
         self.clock = TickingClock()
         self.client = LocalDynamoDbClient(table_definition(TABLE))
-        self.initiatives = InitiativeRegistry(
-            InMemoryInitiativeRepository(), InMemoryRegistryEventSink()
+        seeded = (
+            InitiativeMembership(OWNER.subject_id, ALPHA, (Role.DEVELOPER,)),
+            InitiativeMembership(PEER.subject_id, ALPHA, (Role.DEVELOPER,)),
+            InitiativeMembership(REVIEWER.subject_id, ALPHA, (Role.REVIEWER,)),
+            InitiativeMembership(ADMIN.subject_id, ALPHA, (Role.INITIATIVE_ADMIN,)),
+            InitiativeMembership(VIEWER.subject_id, ALPHA, (Role.VIEWER,)),
+            InitiativeMembership(BETA_ADMIN.subject_id, BETA, (Role.INITIATIVE_ADMIN,)),
+            InitiativeMembership(REVIEWER.subject_id, BETA, (Role.VIEWER,)),
         )
+        if durable_configuration:
+            # What a deployment with durable configuration composes.
+            repository = DynamoDbInitiativeRepository(self.client, TABLE)
+            self.memberships = DynamoDbMembershipRepository(self.client, TABLE)
+            for membership in seeded:
+                self.memberships.put_membership(membership, expected_version=None)
+            self.onboarding = DynamoDbOnboardingStore(self.client, TABLE)
+        else:
+            repository = InMemoryInitiativeRepository()
+            self.memberships = InMemoryMembershipRepository(seeded)
+            self.onboarding = InMemoryOnboardingStore(repository, self.memberships)
+        self.initiatives = InitiativeRegistry(repository, InMemoryRegistryEventSink())
         for profile in profiles:
             self.initiatives.create(profile)
-        self.memberships = InMemoryMembershipRepository(
-            (
-                InitiativeMembership(OWNER.subject_id, ALPHA, (Role.DEVELOPER,)),
-                InitiativeMembership(PEER.subject_id, ALPHA, (Role.DEVELOPER,)),
-                InitiativeMembership(REVIEWER.subject_id, ALPHA, (Role.REVIEWER,)),
-                InitiativeMembership(ADMIN.subject_id, ALPHA, (Role.INITIATIVE_ADMIN,)),
-                InitiativeMembership(VIEWER.subject_id, ALPHA, (Role.VIEWER,)),
-                InitiativeMembership(BETA_ADMIN.subject_id, BETA, (Role.INITIATIVE_ADMIN,)),
-                InitiativeMembership(REVIEWER.subject_id, BETA, (Role.VIEWER,)),
-            )
-        )
         git = frozenset({ToolPermission.GIT_READ, ToolPermission.GIT_WRITE})
         artifacts = frozenset({ToolPermission.ARTIFACT_READ, ToolPermission.ARTIFACT_WRITE})
         self.roles = RolePolicy(
@@ -120,11 +136,18 @@ class ConsoleWorld:
                         }
                     ),
                 ),
+                RoleGrant(
+                    Role.PLATFORM_ADMIN,
+                    admin_permissions=frozenset({AdminPermission.PLATFORM_MANAGE}),
+                ),
             )
         )
         self.contexts = GatewayContextResolver(self.initiatives, self.memberships, self.roles)
         self.authorization = AuthorizationService(
-            self.memberships, self.roles, InMemoryAuthorizationAuditSink()
+            self.memberships,
+            self.roles,
+            InMemoryAuthorizationAuditSink(),
+            platform_admins=InMemoryPlatformAdminRepository(frozenset({ROOT.subject_id})),
         )
         self.audit_store = DynamoDbAuditStore(self.client, TABLE)
         self.audit = AuditTrail(self.audit_store, clock=self.clock)
@@ -149,6 +172,11 @@ class ConsoleWorld:
             InMemoryHumanIdentityVerifier(humans),
             clock=self.clock,
         )
+        self.parts = ConnectionParts(
+            self.authorization,
+            self.audit,
+            **(connection_stores(self.client) if connection_stores else {}),
+        )
         self.workspaces = WorkspaceService(
             self.contexts,
             self.authorization,
@@ -166,6 +194,9 @@ class ConsoleWorld:
             approval_repository=self.approval_repository,
             workspaces=self.workspaces,
             audit=self.audit,
+            audit_store=self.audit_store,
+            onboarding_store=self.onboarding,
+            **self.parts.console_arguments(),
         )
 
     def request_approval(self, requester=OWNER, initiative=ALPHA, key="req-1", profile=None):

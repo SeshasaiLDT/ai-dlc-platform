@@ -1,0 +1,142 @@
+{
+  "result": [
+    {
+      "sys_id": {
+        "display_value": "0123456789abcdef0123456789abcdef",
+        "value": "0123456789abcdef0123456789abcdef"
+      },
+      "number": {
+        "display_value": "INC0010001",
+        "value": "INC0010001"
+      },
+      "short_description": {
+        "display_value": "Login outage",
+        "value": "Login outage"
+      },
+      "description": {
+        "display_value": "Users cannot sign in since 09:00.",
+        "value": "Users cannot sign in since 09:00."
+      },
+      "state": {
+        "display_value": "In Progress",
+        "value": "2"
+      },
+      "priority": {
+        "display_value": "2 - High",
+        "value": "2"
+      },
+      "assignment_group": {
+        "display_value": "Service Desk",
+        "value": "287ebd7da9fe198100f92cc8d1d2154e"
+      },
+      "assigned_to": {
+        "display_value": "Example Agent",
+        "value": "5137153cc611227c000bbd1bd8cd2005"
+      },
+      "caller_id": {
+        "display_value": "Example Caller",
+        "value": "681ccaf9c0a8016400b98a06818d57c7"
+      },
+      "sys_updated_on": {
+        "display_value": "2024-05-01 03:15:30",
+        "value": "2024-05-01 10:15:30"
+      },
+      "sys_mod_count": {
+        "display_value": "4",
+        "value": "4"
+      }
+    },
+    {
+      "sys_id": {
+        "display_value": "11111111111111111111111111111111",
+        "value": "11111111111111111111111111111111"
+      },
+      "number": {
+        "display_value": "INC0010002",
+        "value": "INC0010002"
+      },
+      "short_description": {
+        "display_value": "Login slow",
+        "value": "Login slow"
+      },
+      "description": {
+        "display_value": "Users cannot sign in since 09:00.",
+        "value": "Users cannot sign in since 09:00."
+      },
+      "state": {
+        "display_value": "In Progress",
+        "value": "2"
+      },
+      "priority": {
+        "display_value": "2 - High",
+        "value": "2"
+      },
+      "assignment_group": {
+        "display_value": "Service Desk",
+        "value": "287ebd7da9fe198100f92cc8d1d2154e"
+      },
+      "assigned_to": {
+        "display_value": "Example Agent",
+        "value": "5137153cc611227c000bbd1bd8cd2005"
+      },
+      "caller_id": {
+        "display_value": "Example Caller",
+        "value": "681ccaf9c0a8016400b98a06818d57c7"
+      },
+      "sys_updated_on": {
+        "display_value": "2024-05-01 03:15:30",
+        "value": "2024-05-01 10:15:30"
+      },
+      "sys_mod_count": {
+        "display_value": "4",
+        "value": "4"
+      }
+    },
+    {
+      "sys_id": {
+        "display_value": "22222222222222222222222222222222",
+        "value": "22222222222222222222222222222222"
+      },
+      "number": {
+        "display_value": "INC0010003",
+        "value": "INC0010003"
+      },
+      "short_description": {
+        "display_value": "Login loop",
+        "value": "Login loop"
+      },
+      "description": {
+        "display_value": "Users cannot sign in since 09:00.",
+        "value": "Users cannot sign in since 09:00."
+      },
+      "state": {
+        "display_value": "In Progress",
+        "value": "2"
+      },
+      "priority": {
+        "display_value": "2 - High",
+        "value": "2"
+      },
+      "assignment_group": {
+        "display_value": "Service Desk",
+        "value": "287ebd7da9fe198100f92cc8d1d2154e"
+      },
+      "assigned_to": {
+        "display_value": "Example Agent",
+        "value": "5137153cc611227c000bbd1bd8cd2005"
+      },
+      "caller_id": {
+        "display_value": "Example Caller",
+        "value": "681ccaf9c0a8016400b98a06818d57c7"
+      },
+      "sys_updated_on": {
+        "display_value": "2024-05-01 03:15:30",
+        "value": "2024-05-01 10:15:30"
+      },
+      "sys_mod_count": {
+        "display_value": "4",
+        "value": "4"
+      }
+    }
+  ]
+}

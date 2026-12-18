@@ -8,6 +8,7 @@ such as an environment variable the code would reject at start-up.
 import importlib
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -90,8 +91,35 @@ def test_only_agents_can_read_connection_secrets_and_only_under_their_environmen
     assert "secretsmanager:GetSecretValue" in TERRAFORM["agents.tf"]
     assert ":secret:${local.secret_path}/${type}/*" in TERRAFORM["agents.tf"]
     for name, text in TERRAFORM.items():
-        if name not in ("agents.tf", "ingestion.tf"):
+        if name not in ("agents.tf", "ingestion.tf", "connections.tf"):
             assert "secretsmanager:Get" not in text, name
+    # The control plane never reads a connection secret, in any configuration mode. To test a
+    # connection it may only invoke the validation functions, by name.
+    control = TERRAFORM["control_plane.tf"]
+    assert "secretsmanager" not in control and "local.secret_path" not in control
+    grant = control[control.index('sid     = "ConnectionValidation"') :]
+    assert 'actions = ["lambda:InvokeFunction"]' in grant[:120]
+    assert "for name in values(local.validator_names)" in grant[:260]
+    assert re.search(r'variable "configuration_store" \{.*?default\s+= "seed"', ALL, re.S)
+    # The functions that do read them: one grant, scoped to each function's own secret types
+    # under this environment's connection path.
+    functions = TERRAFORM["connections.tf"]
+    assert functions.count("secretsmanager:Get") == 1
+    assert (
+        "for type in local.connection_secret_types[each.key] :\n"
+        '      "arn:${local.partition}:secretsmanager:${var.region}:${var.account_id}'
+        ':secret:${local.secret_path}/${type}/*"'
+    ) in functions
+    assert 'providers = ["git-repository", "jira", "servicenow"]' in functions
+    assert 'knowledge = ["knowledge"]' in functions
+    for target, kind in (
+        ("Jira", "jira"),
+        ("ServiceNow", "servicenow"),
+        ("RemoteGit", "git-repository"),
+    ):
+        assert re.search(
+            rf'{target}\s+= \{{ slug = "[a-z]+", secret_type = "{kind}" \}}', functions
+        )
     # The ingestion function reads exactly one secret, and it is not a connection secret.
     ingestion = TERRAFORM["ingestion.tf"]
     assert ingestion.count("secretsmanager:GetSecretValue") == 1
@@ -436,3 +464,341 @@ def test_the_database_command_applies_the_lexical_schema_after_the_base_schema_a
     assert zero < pending < loop.index('if [ "$pending" -eq 0 ]') < loop.index("return 0")
     assert loop.count("return 0") == 1 and "break" not in loop
     assert loop.count("die ") == 4 and 'sleep "$delay"' in loop and "-le 60" in loop
+
+
+def test_validation_runs_in_its_own_functions_with_only_what_each_needs():
+    functions = TERRAFORM["connections.tf"]
+    validator = functions[functions.index('resource "aws_lambda_function" "validator"') :]
+    validator = validator[: validator.index("\n}\n")]
+    assert 'command = ["ai_dlc.deployment.connection_validator.handler"]' in validator
+    assert "image_uri     = local.control_plane_uri" in validator
+    # Only the knowledge validator is in the VPC, on the private subnets, behind a security
+    # group whose only non-AWS destination is the database.
+    assert 'for_each = each.key == "knowledge" ? [1] : []' in validator
+    assert (
+        "aws_subnet.private" in validator
+        and "aws_security_group.knowledge_validator.id" in validator
+    )
+    egress = re.findall(
+        r'resource "aws_vpc_security_group_egress_rule" "knowledge_validator_(\w+)" \{(.*?)\n\}',
+        functions,
+        re.S,
+    )
+    assert sorted(name for name, _ in egress) == ["database", "dynamodb", "endpoints"]
+    assert all("cidr_ipv4" not in body for _, body in egress)
+    assert (
+        'resource "aws_vpc_security_group_ingress_rule" "database_from_knowledge_validator"'
+        in functions
+    )
+    # A validator reads connection records only, and writes nothing.
+    records = functions[functions.index('sid       = "ConnectionRecords"') :][:400]
+    assert 'actions   = ["dynamodb:GetItem"]' in records
+    assert '"dynamodb:LeadingKeys"' in records and '["PLATFORM#CONNECTIONS"]' in records
+    # Its settings are the ones the validator reads.
+    names = set(re.findall(r"AIDLC_DEPLOY_([A-Z_]+)\s*=", validator))
+    assert names == {
+        "VALIDATOR_SCOPE", "ENVIRONMENT", "REGION", "TABLE_NAME", "SECRET_PREFIX",
+        "CONNECTION_HOSTS",
+    }  # fmt: skip
+
+
+def test_the_gateway_its_targets_and_the_agents_are_wired_together():
+    functions, agents = TERRAFORM["connections.tf"], TERRAFORM["agents.tf"]
+    target = functions[functions.index('resource "aws_lambda_function" "gateway_target"') :]
+    target = target[: target.index("\n}\n")]
+    assert 'command = ["ai_dlc.deployment.gateway_target.handler"]' in target
+    assert "vpc_config" not in target
+    assert "AIDLC_DEPLOY_GATEWAY_TARGET      = each.key" in target
+    assert "AIDLC_DEPLOY_GATEWAY_PARAMETER   = local.gateway_parameter" in target
+    # Off by default, and only with durable configuration.
+    assert re.search(r'variable "enterprise_tools_enabled" \{.*?default\s+= false', ALL, re.S)
+    assert (
+        "tools_enabled       = var.enterprise_tools_enabled && local.connections_enabled"
+        in functions
+    )
+    # One stack: every agent role may call the Gateway; each target consumes invocations.
+    stack = functions[functions.index('resource "aws_cloudformation_stack" "enterprise_gateway"') :]
+    assert 'RuntimeRoleNames             = join(",", [for capability in local.capabilities' in stack
+    template = json.loads((ROOT / "infrastructure/agentcore/gateway.json").read_text())
+    assert template["Parameters"]["RuntimeRoleNames"]["Type"] == "CommaDelimitedList"
+    for policy in ("RuntimeGatewayInvokePolicy", "RuntimeInvocationWritePolicy"):
+        assert template["Resources"][policy]["Properties"]["Roles"] == {"Ref": "RuntimeRoleNames"}
+    assert set(re.findall(r"^    (\w+)\s+=", stack[: stack.index("\n}\n")], re.M)) == set(
+        template["Parameters"]
+    )
+    # Agents and the control plane learn the Gateway from the stack's outputs.
+    for name in ("GATEWAY_URL", "GATEWAY_ID", "GATEWAY_TARGETS", "INVOCATION_TABLE"):
+        assert (
+            f"AIDLC_DEPLOY_{name}" in agents
+            and f"AIDLC_DEPLOY_{name}" in TERRAFORM["control_plane.tf"]
+        )
+    for output in (
+        "GatewayId",
+        "JiraTargetId",
+        "ServiceNowTargetId",
+        "RemoteGitTargetId",
+        "InvocationTableName",
+    ):
+        assert output in template["Outputs"] and f'"{output}"' in functions
+    # The parameter the targets read holds exactly the four identifiers, none secret.
+    parameter = functions[functions.index('resource "aws_ssm_parameter" "enterprise_gateway"') :]
+    assert set(re.findall(r"^    (\w+)\s+=", parameter[: parameter.index("\n}\n")], re.M)) == {
+        "gateway_url", "gateway_id", "gateway_targets", "invocation_table",
+    }  # fmt: skip
+    assert 'type        = "String"' in parameter
+
+
+# -- TLS to the knowledge database ---------------------------------------------------------------
+
+
+def test_images_reaching_the_knowledge_database_trust_the_rds_ca_and_the_system_cas():
+    """The knowledge validation function runs the control-plane image, so that image carries
+    the same extended trust store as the ingestion and agent images."""
+    images = ROOT / "infrastructure/images"
+    expected = {
+        "agent.Dockerfile": "/etc/ssl/certs/ca-certificates.crt",
+        "ingestion.Dockerfile": "/etc/pki/tls/certs/ca-bundle.crt",
+        "control-plane.Dockerfile": "/etc/pki/tls/certs/ca-bundle.crt",
+    }
+    for name, system_bundle in expected.items():
+        text = (images / name).read_text()
+        assert (
+            "ADD --chmod=644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
+            in text
+        )
+        # Appended to the system bundle (never replacing it), in a new file the process is told
+        # to use; the bundle is not downloaded from anywhere else.
+        directory = system_bundle.rsplit("/", 1)[0]
+        assert f"cat {system_bundle} /tmp/rds-ca.pem > {directory}/aidlc-ca-bundle.pem" in text, (
+            name
+        )
+        assert f"SSL_CERT_FILE={directory}/aidlc-ca-bundle.pem" in text, name
+        assert text.count("rds.amazonaws.com") == 1, name
+    # The knowledge validator is an instance of that image.
+    functions = TERRAFORM["connections.tf"]
+    validator = functions[functions.index('resource "aws_lambda_function" "validator"') :]
+    assert "image_uri     = local.control_plane_uri" in validator[: validator.index("\n}\n")]
+    assert "local.control_plane_uri = " not in functions
+    assert 'aws_ecr_repository.this["control-plane"]' in TERRAFORM["control_plane.tf"]
+
+
+def test_the_database_driver_verifies_the_certificate_and_the_host_name(monkeypatch, tmp_path):
+    import ssl
+    import sys
+    import types
+
+    from ai_dlc.adapters.knowledge.pgvector import pg8000_connect
+    from ai_dlc.application.secrets.models import ConnectionSecret
+
+    seen = {}
+
+    class DatabaseError(Exception):
+        pass
+
+    def connect(**kwargs):
+        seen.update(kwargs)
+        return types.SimpleNamespace(autocommit=True)
+
+    dbapi = types.SimpleNamespace(connect=connect, DatabaseError=DatabaseError)
+    monkeypatch.setitem(sys.modules, "pg8000", types.SimpleNamespace(dbapi=dbapi))
+    monkeypatch.setitem(sys.modules, "pg8000.dbapi", dbapi)
+    secret = ConnectionSecret(
+        {"username": "u", "password": "p", "host": "db.internal.test", "dbname": "k"}, "v1"
+    )
+    pg8000_connect(secret)
+    context = seen["ssl_context"]
+    assert context.verify_mode is ssl.CERT_REQUIRED and context.check_hostname is True
+    assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+
+    # The trust store the image configures is the one the context uses: a CA written to the
+    # file named by SSL_CERT_FILE is trusted, and the system CAs are the same context's.
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test RDS Root CA")])
+    now = datetime.datetime.now(datetime.UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    bundle = tmp_path / "aidlc-ca-bundle.pem"
+    bundle.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    pg8000_connect(secret)
+    trusted = seen["ssl_context"].get_ca_certs()
+    assert any(
+        dict(item[0] for item in entry["subject"]).get("commonName") == "Test RDS Root CA"
+        for entry in trusted
+    )
+
+
+# -- What a Gateway target function may do in the operational table ------------------------------
+
+
+def _target_statements() -> dict[str, dict]:
+    """The ``dynamic "statement"`` blocks of the target functions' role, by sid."""
+    import re
+
+    text = TERRAFORM["connections.tf"]
+    found = {}
+    for block in re.finditer(
+        r'dynamic "statement" \{\s*for_each = startswith\(each.key, "target-"\)', text
+    ):
+        body = text[block.start() : text.index("\n  }\n", block.start())]
+        sid = re.search(r'sid\s*=\s*"(\w+)"', body)
+        if sid is None:
+            continue
+        actions = re.search(r"actions\s*=\s*\[(.*?)\]", body, re.S)
+        values = re.search(r'variable\s*=\s*"dynamodb:LeadingKeys"\s*values\s*=\s*(\S+)', body)
+        found[sid.group(1)] = {
+            "effect": (re.search(r'effect\s*=\s*"(\w+)"', body) or [None, "Allow"])[1],
+            "actions": re.findall(r'"(dynamodb:\w+)"', actions.group(1)) if actions else [],
+            "keys": values.group(1) if values else None,
+            "test": (
+                re.search(r'test\s*=\s*"(\w+:?\w*)"\s*variable\s*=\s*"dynamodb:LeadingKeys"', body)
+                or [None, None]
+            )[1],
+            "resources": re.search(r"resources\s*=\s*\[(.*?)\]", body, re.S).group(1),
+        }
+    return found
+
+
+def _partitions(name: str) -> list[str]:
+    import re
+
+    block = re.search(
+        rf"target_{name}_partitions\s*=\s*\[(.*?)\]", TERRAFORM["connections.tf"], re.S
+    )
+    return re.findall(r'"([^"]+)"', block.group(1))
+
+
+def test_target_functions_have_separate_scoped_statements_for_reads_approvals_and_audit():
+    statements = _target_statements()
+    allowed = {
+        k: v
+        for k, v in statements.items()
+        if v["effect"] == "Allow" and any(a.startswith("dynamodb:") for a in v["actions"])
+    }
+    assert set(allowed) == {"ConfigurationRead", "ApprovalRead", "AuditWrite"}
+    assert allowed["ConfigurationRead"]["actions"] == ["dynamodb:GetItem", "dynamodb:Query"]
+    assert allowed["ApprovalRead"]["actions"] == ["dynamodb:GetItem", "dynamodb:Query"]
+    assert allowed["AuditWrite"]["actions"] == ["dynamodb:PutItem"]
+    for sid, expected in (
+        ("ConfigurationRead", "configuration"),
+        ("ApprovalRead", "approval"),
+        ("AuditWrite", "audit"),
+    ):
+        statement = allowed[sid]
+        assert statement["test"] == "ForAllValues:StringLike", sid
+        assert statement["keys"] == f"local.target_{expected}_partitions", sid
+        # The table only: no index (no scan-like reads through a GSI), no other resource.
+        assert statement["resources"].strip() == "local.table_arn", sid
+    # No statement for target functions allows anything else in DynamoDB, and the old
+    # table-wide grant (index wildcard included) is gone.
+    assert "/index/*" not in "".join(v["resources"] for k, v in allowed.items())
+    assert all(v["keys"] for v in allowed.values())
+
+
+def test_target_functions_are_denied_every_write_outside_the_audit_partitions():
+    statements = _target_statements()
+    outside = statements["DenyConfigurationWrites"]
+    assert outside["effect"] == "Deny" and outside["actions"] == ["dynamodb:PutItem"]
+    assert outside["test"] == "ForAnyValue:StringNotLike"
+    assert outside["keys"] == "local.target_audit_partitions"
+    others = statements["DenyOtherWrites"]
+    assert others["effect"] == "Deny"
+    assert set(others["actions"]) == {
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:BatchWriteItem",
+        "dynamodb:TransactWriteItems",
+    }
+
+
+def test_the_partition_patterns_cover_what_is_needed_and_never_what_must_not_change():
+    """Check the patterns against real keys built by the storage layer."""
+    from fnmatch import fnmatchcase
+
+    from ai_dlc.adapters.dynamodb import keys
+
+    def matches(patterns, partition):
+        return any(fnmatchcase(partition, pattern) for pattern in patterns)
+
+    configuration, approval, audit = (
+        _partitions("configuration"),
+        _partitions("approval"),
+        _partitions("audit"),
+    )
+    when = datetime(2026, 1, 2, tzinfo=UTC)
+    writable = {
+        "audit": keys.audit_pk("travel-platform", when),
+        "platform audit": keys.audit_pk(None, when),
+    }
+    for name, partition in writable.items():
+        assert matches(audit, partition), name
+    must_not_be_writable = {
+        "initiative configuration": keys.initiative_config_pk("travel-platform"),
+        "memberships": keys.initiative_members_pk("travel-platform"),
+        "a principal's memberships": keys.principal_memberships_pk("dana"),
+        "initiative directory": keys.INITIATIVE_DIRECTORY_PK,
+        "platform administrators": keys.PLATFORM_ADMINS_PK,
+        "connection definitions": keys.CONNECTIONS_PK,
+        "resource bindings": keys.BINDINGS_PK,
+        "model registry": keys.MODEL_REGISTRY_PK,
+        "approval decisions": keys.tool_approval_pk("travel-platform", "approval-1"),
+        "approval pointer": keys.tool_approval_lookup_pk("approval-1"),
+        "approval request key": keys.tool_approval_request_key_pk("a" * 64),
+        "pending approvals": keys.tool_approvals_pending_pk("travel-platform"),
+        "principal approvals": keys.principal_tool_approvals_pk("dana"),
+        "workspaces": keys.workspace_pk("travel-platform", "ws-1"),
+        "artifacts": keys.artifact_pk("travel-platform", "art-1"),
+        "traces": keys.trace_pk("travel-platform", "trace-1"),
+    }
+    for name, partition in must_not_be_writable.items():
+        assert not matches(audit, partition), f"audit grant reaches {name}"
+    # Reads: what the target functions need is there, and nothing of other state.
+    needed = {
+        "initiative configuration": (configuration, keys.initiative_config_pk("travel-platform")),
+        "memberships": (configuration, keys.initiative_members_pk("travel-platform")),
+        "initiative directory": (configuration, keys.INITIATIVE_DIRECTORY_PK),
+        "platform administrators": (configuration, keys.PLATFORM_ADMINS_PK),
+        "connection definitions": (configuration, keys.CONNECTIONS_PK),
+        "resource bindings": (configuration, keys.BINDINGS_PK),
+        "approval record": (approval, keys.tool_approval_pk("travel-platform", "approval-1")),
+        "approval pointer": (approval, keys.tool_approval_lookup_pk("approval-1")),
+        "approval request key": (approval, keys.tool_approval_request_key_pk("a" * 64)),
+    }
+    for name, (patterns, partition) in needed.items():
+        assert matches(patterns, partition), f"target functions cannot read {name}"
+    readable = configuration + approval
+    for name in (
+        "workspaces",
+        "artifacts",
+        "traces",
+        "model registry",
+        "principal approvals",
+        "pending approvals",
+        "principal approvals",
+    ):
+        assert not matches(readable, must_not_be_writable[name]), f"reads reach {name}"
+    assert not matches(readable, keys.audit_pk("travel-platform", when))
+
+
+def test_validation_functions_still_read_only_connection_records():
+    text = TERRAFORM["connections.tf"]
+    block = text[text.index('sid       = "ConnectionRecords"') :]
+    block = block[: block.index("\n  }\n")]
+    assert 'actions   = ["dynamodb:GetItem"]' in block
+    assert 'values   = ["PLATFORM#CONNECTIONS"]' in block

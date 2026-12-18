@@ -173,6 +173,8 @@ Rollback does not undo data written by the newer build. Operational records are 
 
 ## Known gaps to expect on the first run
 
+- Connection and model administration are off by default (`configuration_store = "seed"`). Turning them on, and enterprise tools (`enterprise_tools_enabled`), is in [connections-setup](connections-setup.md).
+
 - The exact AgentCore invocation URL form for A2A, and whether `AGENTCORE_RUNTIME_URL` is set in the container, are taken from AWS documentation and not yet observed.
 - Sign-out against Cognito may not redirect back: Cognito's logout endpoint is not standard OIDC end-session.
 - AgentCore VPC mode supports specific availability zones per region; a subnet in an unsupported zone fails the runtime create. Adjust `availability_zone_count` or the zone list.

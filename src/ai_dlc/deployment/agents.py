@@ -43,6 +43,7 @@ from ai_dlc.adapters.local_workspace import (
     SubprocessWorkspaceExecutor,
     TemporaryWorkspaceManager,
 )
+from ai_dlc.adapters.local_workspace.provider_source import ProviderGitMaterializer
 from ai_dlc.adapters.model_governance import InMemoryGovernanceLedger
 from ai_dlc.adapters.model_governance.bedrock import BedrockConverseProvider
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
@@ -77,6 +78,7 @@ from ai_dlc.composition.capability_agents import (
 )
 from ai_dlc.composition.operational import build_operational_state
 
+from .approvals import LinkedApprovalLookup, approval_repository
 from .config import DeploymentConfigError, load_config
 from .control_plane import _logger, _stdout_line
 from .platform import AwsClients, Platform, build_platform
@@ -84,7 +86,7 @@ from .seed import load_seed
 
 
 class GatewayNotConnected:
-    """The AgentCore Gateway transport before its target functions and connectors exist."""
+    """The transport of a deployment with no AgentCore Gateway configured: it fails closed."""
 
     def invoke(self, tool_name, arguments, *, context, message_id):
         raise RuntimeError("enterprise gateway is not connected in this deployment")
@@ -111,6 +113,8 @@ def build_agent_dependencies(
     vector_search=None,
     workspace_root: Path | None = None,
     connect=None,
+    gateway_transport=None,
+    gateway_sign=None,
 ) -> CapabilityHostDependencies:
     config, clients = platform.config, platform.clients
     profiles = RoleProfiles.defaults()
@@ -145,6 +149,9 @@ def build_agent_dependencies(
             statement_timeout_ms=bound_ms,
             lexical_timeout_ms=settings.lexical_timeout_ms,
             lexical_max_terms=settings.lexical_max_terms,
+            # With durable configuration a knowledge store is a connection like any other:
+            # its status, assignment and validation are checked before every query.
+            runtime=platform.connection_runtime(ResourceType.KNOWLEDGE),
         )
 
     state = build_operational_state(
@@ -188,33 +195,67 @@ def build_agent_dependencies(
         )
 
     discovery = GatewayDiscovery(GatewayCatalog.from_handlers(), platform.tool_policies)
-    gateway = GatewayRuntimeAccess(
-        discovery,
-        GatewayNotConnected(),
-        TrustedInvocationRegistry(
-            InMemoryInvocationRecordStore(),
-            platform.contexts,
-            gateway_id="not-connected",
-            target_ids={"Jira": "none", "ServiceNow": "none", "RemoteGit": "none"},
-        ),
-    )
+    if config.gateway_connected and (gateway_transport is not None or gateway_sign is not None):
+        # Enterprise tools leave the runtime only as MCP calls to the Gateway. The runtime
+        # holds no provider credential and reaches no provider: the target functions do.
+        from ai_dlc.adapters.connections.client import provider_http_client
+        from ai_dlc.adapters.gateway.transport import AgentCoreGatewayTransport
+
+        from .gateway_target import invocation_registry
+
+        gateway = GatewayRuntimeAccess(
+            discovery,
+            gateway_transport
+            or AgentCoreGatewayTransport(
+                config.gateway_url, sign=gateway_sign, client_factory=provider_http_client
+            ),
+            invocation_registry(platform),
+        )
+    else:
+        gateway = GatewayRuntimeAccess(
+            discovery,
+            GatewayNotConnected(),
+            TrustedInvocationRegistry(
+                InMemoryInvocationRecordStore(),
+                platform.contexts,
+                gateway_id="not-connected",
+                target_ids={"Jira": "none", "ServiceNow": "none", "RemoteGit": "none"},
+            ),
+        )
 
     root = workspace_root or Path(tempfile.mkdtemp(prefix="aidlc-workspaces-"))
     git = shutil.which("git")
     workspace_handler = None
     if git is not None:
         runner = SafeProcessRunner({"git": Path(git)})
+        # A workspace is cloned from the provider the bound connection names, with that
+        # connection's credential, after the same checks every use of a connection passes.
+        # Without durable configuration there are no connections: nothing is cloned.
+        git_runtime = (
+            platform.connection_runtime(ResourceType.GIT_REPOSITORY)
+            if clients.secretsmanager is not None
+            else None
+        )
+        if git_runtime is None:
+            source = GitSourceNotConnected()
+        else:
+            # Credential helpers live beside the workspaces, never inside one.
+            helpers = Path(tempfile.mkdtemp(prefix="aidlc-git-helpers-"))
+            helpers.chmod(0o700)
+            source = ProviderGitMaterializer(git_runtime, runner, helper_root=helpers)
         workspace_handler = LocalWorkspaceToolHandler(
             GovernedWorkspaceService(
                 platform.tool_policy,
                 platform.bindings,
-                TemporaryWorkspaceManager(root, GitSourceNotConnected()),
+                TemporaryWorkspaceManager(root, source),
                 SubprocessWorkspaceExecutor(runner),
                 InMemoryCommitHandoffStore(),
                 InMemoryWorkspaceAuditSink(),
             )
         )
 
+    workspace_repository = DynamoDbWorkspaceRepository(clients.dynamodb, config.table_name)
+    executions = WorkspaceExecutionDirectory(workspace_repository)
     return CapabilityHostDependencies(
         authentication=platform.authentication,
         contexts=platform.contexts,
@@ -228,8 +269,15 @@ def build_agent_dependencies(
         check_records=DynamoDbCheckRecordStore(clients.dynamodb, config.table_name),
         artifacts=state.artifacts,
         generators=NoRecordedProvenance(),
-        executions=WorkspaceExecutionDirectory(
-            DynamoDbWorkspaceRepository(clients.dynamodb, config.table_name)
+        executions=executions,
+        **(
+            {}
+            if platform.connections is None
+            else {
+                "approvals": LinkedApprovalLookup(
+                    executions, workspace_repository, approval_repository(platform)
+                )
+            }
         ),
         telemetry=Fanout(MetricsTelemetry(state.metrics), TracingTelemetry(state.tracer)),
     )
@@ -320,4 +368,15 @@ def dependencies(environ: Mapping[str, str] | None = None) -> CapabilityHostDepe
         ),
     )
     seed = load_seed(config.seed_uri, s3_client=clients.s3)
-    return build_agent_dependencies(build_platform(config, seed, clients))
+    sign = None
+    if config.gateway_connected:
+        import botocore.session
+
+        from ai_dlc.adapters.gateway.transport import sigv4_signer
+
+        sign = sigv4_signer(botocore.session.get_session(), config.region)
+    return build_agent_dependencies(
+        # Agent runtimes read configuration; only the control plane bootstraps it.
+        build_platform(config, seed, clients, bootstrap=False),
+        gateway_sign=sign,
+    )

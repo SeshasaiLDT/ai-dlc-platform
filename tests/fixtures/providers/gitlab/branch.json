@@ -1,0 +1,11 @@
+{
+  "name": "feature/login",
+  "commit": {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "short_id": "aaaaaaaa",
+    "title": "Add login"
+  },
+  "merged": false,
+  "protected": true,
+  "default": false
+}

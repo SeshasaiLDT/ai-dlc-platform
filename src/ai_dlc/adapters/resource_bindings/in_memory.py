@@ -75,6 +75,12 @@ def _validate_artifact(binding: ResourceBinding, others: tuple[ResourceBinding, 
             raise BindingIsolationError("artifact prefixes overlap across initiatives")
 
 
+def validate_isolation(binding: ResourceBinding, others: tuple[ResourceBinding, ...]) -> None:
+    """The physical-topology rules every binding store enforces before it writes."""
+    _validate_knowledge(binding, others)
+    _validate_artifact(binding, others)
+
+
 class InMemoryResourceBindingRepository:
     def __init__(self) -> None:
         self._records: dict[ResourceBindingKey, ResourceBinding] = {}

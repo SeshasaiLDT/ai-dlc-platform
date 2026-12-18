@@ -1,0 +1,52 @@
+{
+  "pagelen": 100,
+  "page": 1,
+  "size": 4,
+  "values": [
+    {
+      "type": "diffstat",
+      "status": "added",
+      "lines_added": 12,
+      "lines_removed": 0,
+      "old": null,
+      "new": {
+        "path": "src/login.py",
+        "type": "commit_file"
+      }
+    },
+    {
+      "type": "diffstat",
+      "status": "modified",
+      "lines_added": 1,
+      "lines_removed": 1,
+      "old": {
+        "path": "README.md"
+      },
+      "new": {
+        "path": "README.md"
+      }
+    },
+    {
+      "type": "diffstat",
+      "status": "removed",
+      "lines_added": 0,
+      "lines_removed": 4,
+      "old": {
+        "path": "docs/old.md"
+      },
+      "new": null
+    },
+    {
+      "type": "diffstat",
+      "status": "renamed",
+      "lines_added": 0,
+      "lines_removed": 0,
+      "old": {
+        "path": "src/authn.py"
+      },
+      "new": {
+        "path": "src/auth.py"
+      }
+    }
+  ]
+}

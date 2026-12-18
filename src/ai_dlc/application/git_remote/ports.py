@@ -34,6 +34,8 @@ class GitProviderContext:
     binding: GitRepositoryBinding
     correlation_id: str
     timeout_seconds: float
+    # The initiative the resolved binding belongs to; adapters need it to read a credential.
+    initiative_id: str = ""
 
 
 class GitProviderFailure(Exception):

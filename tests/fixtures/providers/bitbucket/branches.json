@@ -1,0 +1,22 @@
+{
+  "pagelen": 2,
+  "page": 1,
+  "size": 3,
+  "next": "https://bitbucket.invalid/2.0/repositories/other/place?page=2",
+  "values": [
+    {
+      "type": "branch",
+      "name": "feature/login",
+      "target": {
+        "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "type": "branch",
+      "name": "main",
+      "target": {
+        "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "pagelen": 10,
+  "page": 1,
+  "size": 2,
+  "values": [
+    {
+      "type": "repository",
+      "name": "Billing",
+      "slug": "billing",
+      "full_name": "example-org/billing",
+      "workspace": {
+        "slug": "example-org"
+      }
+    },
+    {
+      "type": "repository",
+      "name": "Billing Docs",
+      "slug": "billing-docs",
+      "full_name": "example-org/billing-docs",
+      "workspace": {
+        "slug": "example-org"
+      }
+    }
+  ]
+}

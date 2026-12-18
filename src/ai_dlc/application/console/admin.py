@@ -41,7 +41,9 @@ from ai_dlc.application.authorization.ports import (
 )
 from ai_dlc.application.initiative_validation.models import ValidationSeverity
 from ai_dlc.application.initiatives.errors import (
+    InitiativeAlreadyExistsError,
     InitiativeEventDeliveryError,
+    InitiativeNotFoundError,
     InitiativeRevisionConflictError,
 )
 from ai_dlc.application.planning.models import Identifier
@@ -65,6 +67,14 @@ class InitiativeRef(ContractModel):
 
 class ProfileChange(InitiativeRef):
     profile: dict = Field(max_length=64)
+
+
+class OnboardInitiative(ProfileChange):
+    """A new initiative and its first administrator. Platform administrators only."""
+
+    administrator_id: str = Field(min_length=1, max_length=256, pattern=r"^\S+$")
+    # Validate and report findings without creating anything.
+    dry_run: bool = False
 
 
 class ActivateConfiguration(ProfileChange):
@@ -92,6 +102,17 @@ class ConfigurationView(ContractModel):
     revision: int
     profile: dict
     # Set on activation only. False: committed, but the audit outcome could not be recorded.
+    audit_recorded: bool | None = None
+
+
+class OnboardingResult(ContractModel):
+    initiative_id: str
+    valid: bool
+    findings: tuple[Finding, ...]
+    # False for a dry run and for a profile with errors: nothing was created.
+    created: bool
+    revision: int | None = None
+    administrator_id: str | None = None
     audit_recorded: bool | None = None
 
 
@@ -183,7 +204,11 @@ class InitiativeAdmin:
         validation,
         memberships,
         audit=None,
+        onboarding=None,
     ):
+        # ``onboarding``: a store whose ``create(initiative, revision, membership)`` commits
+        # all three or nothing. Without one, onboarding answers ``onboarding_not_configured``.
+        self._onboarding = onboarding
         self._access, self._authorization = access, authorization
         self._registry, self._validation = registry, validation
         self._memberships, self._audit = memberships, audit
@@ -242,6 +267,113 @@ class InitiativeAdmin:
     def _outcome(self, change, action, result, details, reason_code=None) -> bool:
         """After the write was tried. Never raises for a trail failure."""
         return self._audit.try_record(self._event(change, action, result, details, reason_code))
+
+    # -- onboarding -------------------------------------------------------------------------
+
+    def onboard(self, request: OnboardInitiative, principal: Principal) -> OnboardingResult:
+        """Create an initiative and name its first administrator, as one write.
+
+        The only way an initiative comes to exist after deployment, and the only membership a
+        platform administrator writes: from then on the initiative's own administrator manages
+        its configuration and members.
+
+        The initiative and the administrator's membership commit together or not at all, so
+        there is never an initiative waiting for an administrator, and of two concurrent
+        requests exactly one succeeds. Repeating a request that already succeeded (after a
+        lost response, say) succeeds again without writing; a request that differs in any way
+        from what is stored, including the administrator, is refused with
+        ``initiative_exists`` and changes nothing.
+        """
+        if not self._access.is_platform_admin(principal):
+            raise ConsoleError("authorization_failed")
+        initiative_id, administrator = request.initiative_id, request.administrator_id
+        findings, profile = self._findings(request)
+        valid = profile is not None and not any(f.severity == "error" for f in findings)
+        result = OnboardingResult(
+            initiative_id=initiative_id, valid=valid, findings=findings, created=False
+        )
+        if request.dry_run or not valid:
+            return result
+        if self._onboarding is None:
+            raise ConsoleError("onboarding_not_configured")
+        membership = InitiativeMembership(administrator, initiative_id, (Role.INITIATIVE_ADMIN,))
+        done = {"created": True, "revision": 1, "administrator_id": administrator}
+        if self._audit is None:
+            raise ConsoleError("audit_unavailable")
+        correlation = uuid4().hex
+
+        def event(action, outcome, reason_code=None):
+            return self._audit.event(
+                actor=Actor.user(principal),
+                action=action,
+                target_type="initiative",
+                target_id=initiative_id,
+                initiative_id=None,  # the platform's trail: the initiative has no readers yet
+                result=outcome,
+                reason_code=reason_code,
+                correlation_id=correlation,
+                details={"administrator_id": administrator},
+            )
+
+        try:
+            if self._already_onboarded(profile, membership):
+                return result.model_copy(update={**done, "audit_recorded": True})
+        except ConsoleError as refused:
+            if refused.code == "initiative_exists":
+                # An attempt to onboard over an existing initiative is worth a record.
+                self._audit.try_record(
+                    event("initiative.onboarding_failed", "failure", "initiative_exists")
+                )
+            raise
+        try:
+            self._audit.record(event("initiative.onboarding_requested", "unknown"))
+        except AuditError:
+            raise ConsoleError("audit_unavailable") from None
+        failed = "initiative.onboarding_failed"
+        try:
+            self._registry.create(
+                profile,
+                insert=lambda registered, revision: self._onboarding.create(
+                    registered, revision, membership
+                ),
+            )
+        except InitiativeEventDeliveryError:
+            pass  # committed; only the registry's own event was not delivered
+        except InitiativeAlreadyExistsError:
+            # Possibly our own earlier attempt whose answer was lost, or a concurrent twin.
+            if self._already_onboarded(profile, membership):
+                recorded = self._audit.try_record(event("initiative.onboarded", "success"))
+                return result.model_copy(update={**done, "audit_recorded": recorded})
+            self._audit.try_record(event(failed, "failure", "initiative_exists"))
+            raise ConsoleError("initiative_exists") from None
+        except Exception:
+            # All or nothing: either nothing was written, or (outcome unknown) everything
+            # was and repeating the request will say so.
+            self._audit.try_record(event(failed, "unknown", "configuration_storage_failed"))
+            raise ConsoleError("configuration_storage_failed") from None
+        recorded = self._audit.try_record(event("initiative.onboarded", "success"))
+        return result.model_copy(update={**done, "audit_recorded": recorded})
+
+    def _already_onboarded(self, profile, membership: InitiativeMembership) -> bool:
+        """Exactly this onboarding is what is stored: same profile, still at its first
+        revision, and this administrator, enabled, as the initiative's administrator."""
+        initiative_id = membership.initiative_id
+        try:
+            existing = self._registry.get(initiative_id)
+        except InitiativeNotFoundError:
+            return False
+        except Exception:
+            raise ConsoleError("configuration_storage_failed") from None
+        try:
+            stored = self._memberships.find_membership(membership.principal_id, initiative_id)
+        except Exception:
+            raise ConsoleError("membership_storage_failed") from None
+        if existing.current_revision != 1 or existing.profile != profile or stored is None:
+            raise ConsoleError("initiative_exists")
+        found = stored.membership
+        if not found.enabled or Role.INITIATIVE_ADMIN not in found.roles:
+            raise ConsoleError("initiative_exists")
+        return True
 
     # -- configuration ----------------------------------------------------------------------
 

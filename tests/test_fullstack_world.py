@@ -168,3 +168,137 @@ def test_an_administrator_can_list_and_change_members_of_the_composed_stack():
         assert (status, refused["error"]) == (409, "stale_membership")
 
     asyncio.run(scenario())
+
+
+def test_connections_are_added_validated_and_assigned_through_the_composed_stack():
+    async def scenario():
+        stack = FullStack()
+        pat, ada, dana = (Client(stack, name) for name in ("pat", "ada", "dana"))
+        assert (await pat.call("platform.access", {}))[1] == {"platform_admin": True}
+        assert (await ada.call("platform.access", {}))[1] == {"platform_admin": False}
+        status, catalog = await pat.call("connection.catalog", {})
+        assert status == 200
+        github = next(p for p in catalog["providers"] if p["provider_id"] == "github")
+        secret = github["secret_ref_template"].replace("{connection_id}", "acme-github")
+        create = {
+            "connection_id": "acme-github",
+            "provider_id": "github",
+            "display_name": "Acme GitHub",
+            "settings": {"base_url": "https://api.github.com", "owner": "example-org"},
+            "secret_ref": secret,
+            "access": "read_only",
+            "initiatives": [INITIATIVE],
+        }
+        for outsider in (ada, dana):
+            assert (await outsider.call("connection.create", create))[0] == 403
+        assert (await dana.call("connection.list", {"initiative_id": INITIATIVE}))[0] == 403
+        status, created = await pat.call("connection.create", create)
+        assert status == 200, created
+        ref = {"connection_id": "acme-github"}
+
+        # No secret yet: reported as such, with nothing from the secret store.
+        status, tested = await pat.call("connection.test", ref)
+        assert (tested["health"], tested["last_error"]) == ("unhealthy", "secret_not_found")
+        document = {"token": "ghp-not-real", "allowed_initiatives": [INITIATIVE]}
+        stack.connections.secret_store.rotate(secret, document)
+        # A secret that does not say where it may be sent is not sent anywhere.
+        status, tested = await pat.call("connection.test", ref)
+        assert tested["last_error"] == "secret_endpoint_unbound"
+        assert tested["validation_required"] is True
+        assert stack.connections.probes["github"].calls == []
+        stack.connections.secret_store.rotate(
+            secret, {**document, "allowed_hosts": ["api.github.com"]}
+        )
+        stack.connections.probes["github"].failure = "credential_rejected"
+        status, tested = await pat.call("connection.test", ref)
+        assert tested["last_error"] == "credential_rejected"
+        stack.connections.probes["github"].failure = None
+        status, tested = await pat.call("connection.rotate", ref)
+        assert (status, tested["health"], tested["last_error"]) == (200, "healthy", None)
+        assert tested["validation_required"] is False
+        status, state = await pat.call("platform.status", {})
+        assert status == 200 and state["connections"]["healthy"] == 1, state
+        assert {item["id"] for item in state["capabilities"] if item["available"]} >= {
+            "connection_validation"
+        }
+        assert (await dana.call("platform.status", {"initiative_id": INITIATIVE}))[0] == 403
+
+        # The initiative's own administrator sees and assigns it, and cannot edit it.
+        scoped = {**ref, "initiative_id": INITIATIVE}
+        status, seen = await ada.call("connection.get", scoped)
+        assert status == 200 and seen["connection_id"] == "acme-github"
+        status, targets = await ada.call("connection.targets", scoped)
+        assert status == 200 and targets["items"]
+        assert targets["connection_id"] == "acme-github"
+        discovered_at = targets["connection_revision"]
+        assign = {
+            "initiative_id": INITIATIVE,
+            "connection_id": "acme-github",
+            "logical_resource_id": "travel-web",
+            "access": "read_only",
+            "target": {"owner": "example-org", "repository": "travel-web"},
+        }
+        status, refused = await ada.call("connection.assign", {**assign, "access": "read_write"})
+        assert status in (400, 409), refused
+        # Targets chosen from an earlier revision of the connection are refused.
+        status, refused = await ada.call(
+            "connection.assign", {**assign, "connection_revision": discovered_at - 1}
+        )
+        assert (status, refused["error"]) == (409, "stale_connection")
+        status, assigned = await ada.call(
+            "connection.assign", {**assign, "connection_revision": discovered_at}
+        )
+        assert status == 200, assigned
+        status, listed = await ada.call("connection.assignments", {"initiative_id": INITIATIVE})
+        bound = {
+            (i["logical_resource_id"], i["connection_id"])
+            for i in listed["items"]
+            if i["resource_type"] == "git_repository"
+        }
+        assert ("travel-web", "acme-github") in bound
+        assert listed["retrieval"]["mode"] in ("semantic", "hybrid")
+        update = {**create, "display_name": "Renamed", "expected_revision": seen["revision"]}
+        update.pop("provider_id"), update.pop("secret_ref")
+        assert (await ada.call("connection.update", update))[0] == 403
+        # A stale edit is refused and nothing is overwritten.
+        status, stale = await pat.call("connection.update", {**update, "expected_revision": 1})
+        assert (status, stale["error"]) == (409, "stale_connection")
+        status, events = await pat.call(
+            "audit.platform", {"target_type": "connection", "target_id": "acme-github"}
+        )
+        assert status == 200 and "ghp-not-real" not in str(events)
+        assert {e["action"] for e in events["items"]} >= {"connection.created"}
+        assert (await ada.call("audit.platform", {}))[0] == 403
+
+        stack.reset_connections()
+        assert (await pat.call("connection.list", {}))[1]["items"] == []
+        status, listed = await ada.call("connection.assignments", {"initiative_id": INITIATIVE})
+        assert "acme-github" not in str(listed)
+
+    asyncio.run(scenario())
+
+
+def test_models_are_listed_and_registered_through_the_composed_stack():
+    async def scenario():
+        stack = FullStack()
+        pat, ada, dana = (Client(stack, name) for name in ("pat", "ada", "dana"))
+        status, listed = await ada.call("model.list", {"initiative_id": INITIATIVE})
+        assert status == 200 and listed["items"], listed
+        assert (await dana.call("model.list", {"initiative_id": INITIATIVE}))[0] == 403
+        assert (await ada.call("model.available", {}))[0] == 403
+        status, available = await pat.call("model.available", {})
+        assert status == 200 and available["items"]
+        existing = listed["items"][0]
+        spec = {**existing["spec"], "deployment_id": "haiku-routing"}
+        spec["governance"] = {**spec["governance"], "eligible_roles": ["routing"]}
+        assert (await ada.call("model.register", {"spec": spec}))[0] == 403
+        status, registered = await pat.call("model.register", {"spec": spec})
+        assert status == 200, registered
+        assert (registered["enabled"], registered["revision"]) == (False, 1)
+        status, enabled = await pat.call(
+            "model.set_enabled",
+            {"deployment_id": "haiku-routing", "enabled": True, "expected_revision": 1},
+        )
+        assert (status, enabled["enabled"]) == (200, True)
+
+    asyncio.run(scenario())

@@ -62,6 +62,35 @@ class DeploymentConfig(ContractModel):
     )
     # Bounds for hybrid retrieval (JSON object); anything left out keeps its default.
     retrieval_settings: HybridSettings = Field(default_factory=HybridSettings)
+    # Where initiatives, memberships, Resource Bindings, connections and model deployments
+    # live. "seed": read-only, from the seed document, as before. "dynamodb": durable in the
+    # operational table, administered through the console; the seed then only bootstraps
+    # records that do not exist yet.
+    configuration_store: Literal["seed", "dynamodb"] = "seed"
+    # Subjects who are platform administrators from the first request: the explicit bootstrap.
+    # They are the identity provider's subject IDs, and this list is the only way in until
+    # one of them grants another. Comma-separated.
+    platform_admins: frozenset[str] = frozenset()
+    # Host names (or parent domains) a connection's URL may point at. Empty: any public HTTPS
+    # host. Comma-separated, for example "atlassian.net,service-now.com,api.github.com".
+    connection_hosts: frozenset[str] = frozenset()
+    # The AgentCore Gateway enterprise tools go through (agent runtimes and gateway targets).
+    gateway_url: str | None = Field(default=None, pattern=r"^https://", max_length=512)
+    gateway_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,128}$")
+    # Target name (Jira, ServiceNow, RemoteGit) -> AgentCore target ID.
+    gateway_targets: dict[str, str] = Field(default_factory=dict)
+    # The one-use invocation table both sides share.
+    invocation_table: str | None = Field(default=None, min_length=3, max_length=255)
+    # The functions that test connections: one for provider APIs, one inside the VPC for
+    # knowledge stores. Without them the control plane reports validation as unavailable.
+    connection_validator: str | None = Field(default=None, max_length=140)
+    knowledge_validator: str | None = Field(default=None, max_length=140)
+    # Which connections a validation function serves (validation functions only).
+    validator_scope: Literal["providers", "knowledge"] | None = None
+    # The parameter a gateway target function reads the Gateway's identifiers from.
+    gateway_parameter: str | None = Field(default=None, pattern=r"^/[A-Za-z0-9/_.-]{1,200}$")
+    # Which target this function serves (gateway target functions only).
+    gateway_target: Literal["Jira", "ServiceNow", "RemoteGit"] | None = None
 
     @field_validator("agent_endpoints")
     @classmethod
@@ -69,6 +98,36 @@ class DeploymentConfig(ContractModel):
         if any(not endpoint.startswith("https://") for endpoint in value.values()):
             raise ValueError("agent endpoints must be https")
         return value
+
+    @field_validator("platform_admins")
+    @classmethod
+    def subjects(cls, value: frozenset[str]) -> frozenset[str]:
+        if len(value) > 20 or any(not item or len(item) > 256 for item in value):
+            raise ValueError("platform_admins must be at most 20 nonblank subject IDs")
+        return value
+
+    @field_validator("connection_hosts")
+    @classmethod
+    def hosts(cls, value: frozenset[str]) -> frozenset[str]:
+        import re
+
+        pattern = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+        if any(re.fullmatch(pattern, item) is None for item in value):
+            raise ValueError("connection_hosts must be DNS names")
+        return value
+
+    @field_validator("gateway_targets")
+    @classmethod
+    def targets(cls, value: dict[str, str]) -> dict[str, str]:
+        if not set(value) <= {"Jira", "ServiceNow", "RemoteGit"}:
+            raise ValueError("unknown gateway target")
+        return value
+
+    @property
+    def gateway_connected(self) -> bool:
+        return bool(
+            self.gateway_url and self.gateway_id and self.gateway_targets and self.invocation_table
+        )
 
     @field_validator("rerank_model_arn")
     @classmethod
@@ -78,8 +137,14 @@ class DeploymentConfig(ContractModel):
         return value
 
 
-_JSON_FIELDS = {"artifact_buckets", "agent_endpoints", "agent_runtimes", "retrieval_settings"}
-_LIST_FIELDS = {"oidc_audiences"}
+_JSON_FIELDS = {
+    "artifact_buckets",
+    "agent_endpoints",
+    "agent_runtimes",
+    "retrieval_settings",
+    "gateway_targets",
+}
+_LIST_FIELDS = {"oidc_audiences", "platform_admins", "connection_hosts"}
 
 
 def load_config(environ: Mapping[str, str]) -> DeploymentConfig:

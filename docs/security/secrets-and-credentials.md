@@ -27,7 +27,7 @@ The name is derived by `ai_dlc.application.secrets.SecretRef` from four values t
 
 ### Secret document
 
-JSON with any of `username`, `password`, `host`, `port`, `dbname`, `token`, `client_id`, `client_secret`, `base_url`. The fields RDS adds (`engine`, `dbInstanceIdentifier`, `dbClusterIdentifier`) are ignored. Any other field makes the whole document invalid. An optional `allowed_initiatives` list restricts a dedicated connection to those initiatives.
+JSON with any of `username`, `password`, `host`, `port`, `dbname`, `token`, `client_id`, `client_secret`, `base_url`. The fields RDS adds (`engine`, `dbInstanceIdentifier`, `dbClusterIdentifier`) are ignored. Any other field makes the whole document invalid. An optional `allowed_initiatives` list restricts a dedicated connection to those initiatives. `allowed_hosts` lists the exact hosts the credential may be sent to; it is required for every connection that has a URL (Git, Jira, ServiceNow), and a secret without it is never sent anywhere ([connections](../architecture/connections.md#where-a-credential-may-be-sent)).
 
 ## Least privilege
 
@@ -66,6 +66,6 @@ Error messages never include the secret's name, the alias, or the SDK's message.
 
 ## Not covered yet
 
-- Git, Jira and ServiceNow credentials: the containers and IAM paths are ready, the connectors are not.
+- Git, Jira and ServiceNow credentials are read by the Gateway target functions (one secret type each) and, for validation, by the two validation functions ([connections](../architecture/connections.md#validation-is-a-separate-workload)). The control plane cannot read any connection secret in any configuration mode. An agent runtime reads `git-repository` secrets only if `agent_secret_types` grants it, to clone a workspace.
 - Automatic rotation schedules (Secrets Manager rotation functions). Rotation is operator-run.
 - Observed IAM denial in AWS. The denial path is tested against a double that raises the SDK's error.

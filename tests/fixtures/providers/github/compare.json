@@ -1,0 +1,48 @@
+{
+  "status": "ahead",
+  "ahead_by": 2,
+  "behind_by": 0,
+  "total_commits": 2,
+  "commits": [
+    {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "files": [
+    {
+      "sha": "f1",
+      "filename": "src/login.py",
+      "status": "added",
+      "additions": 12,
+      "deletions": 0,
+      "changes": 12,
+      "patch": "@@ -0,0 +1,2 @@\n+def login():\n+    return True"
+    },
+    {
+      "sha": "f2",
+      "filename": "README.md",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 1,
+      "changes": 2,
+      "patch": "@@ -1 +1 @@\n-old\n+new"
+    },
+    {
+      "sha": "f3",
+      "filename": "docs/old.md",
+      "status": "removed",
+      "additions": 0,
+      "deletions": 4,
+      "changes": 4
+    },
+    {
+      "sha": "f4",
+      "filename": "src/auth.py",
+      "previous_filename": "src/authn.py",
+      "status": "renamed",
+      "additions": 0,
+      "deletions": 0,
+      "changes": 0
+    }
+  ]
+}

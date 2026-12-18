@@ -1,0 +1,8 @@
+{
+  "type": "branch",
+  "name": "feature/login",
+  "target": {
+    "type": "commit",
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}
