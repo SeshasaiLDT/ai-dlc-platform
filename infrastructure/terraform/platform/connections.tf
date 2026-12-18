@@ -52,6 +52,19 @@ locals {
     RemoteGit  = local.gateway_outputs["RemoteGitTargetId"]
   } : {}
   invocation_table = lookup(local.gateway_outputs, "InvocationTableName", "")
+  # The operational table's partition-key patterns (dynamodb:LeadingKeys, StringLike: "*"
+  # matches any characters) a Gateway target function may touch. IDs never contain "#".
+  target_configuration_partitions = [
+    "INIT#*#CONFIG",
+    "INIT#*#MEMBERS",
+    "PLATFORM#INITIATIVES",
+    "PLATFORM#ADMINS",
+    "PLATFORM#BINDINGS",
+    "PLATFORM#CONNECTIONS",
+  ]
+  target_approval_partitions = ["INIT#*#TOOLAPPROVAL#*", "PLATFORM#TOOLAPPROVAL#*", "PLATFORM#TOOLAPPROVALKEY#*"]
+  target_audit_partitions    = ["INIT#*#AUDIT#*", "PLATFORM#AUDIT#*"]
+
   # Where the target functions read the Gateway's identifiers at cold start. They cannot be
   # environment variables: a target's own ID exists only after the function it points at.
   gateway_parameter = "/aidlc/${var.environment}/enterprise-gateway"
@@ -130,14 +143,86 @@ data "aws_iam_policy_document" "connection_function" {
     }
   }
 
-  # A target function reads configuration (initiatives, memberships, bindings, connections,
-  # approvals) and writes audit events. It never changes configuration or decides an approval.
+  # A target function reads configuration and approvals and writes audit events. Each is its
+  # own statement, scoped by the table's partition-key convention (docs/architecture/
+  # operational-state-model.md), so the function cannot change a membership, an initiative's
+  # configuration, a connection, a binding or an approval decision, nor read workspaces,
+  # artifacts or anything else. The partitions are what the code touches: a test records its
+  # real calls and checks every one against these lists.
   dynamic "statement" {
     for_each = startswith(each.key, "target-") ? [1] : []
 
     content {
-      sid       = "ConfigurationAndAudit"
-      actions   = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"]
+      sid       = "ConfigurationRead"
+      actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+      resources = [local.table_arn]
+
+      condition {
+        test     = "ForAllValues:StringLike"
+        variable = "dynamodb:LeadingKeys"
+        values   = local.target_configuration_partitions
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = startswith(each.key, "target-") ? [1] : []
+
+    content {
+      sid       = "ApprovalRead"
+      actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+      resources = [local.table_arn]
+
+      condition {
+        test     = "ForAllValues:StringLike"
+        variable = "dynamodb:LeadingKeys"
+        values   = local.target_approval_partitions
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = startswith(each.key, "target-") ? [1] : []
+
+    content {
+      sid       = "AuditWrite"
+      actions   = ["dynamodb:PutItem"]
+      resources = [local.table_arn]
+
+      condition {
+        test     = "ForAllValues:StringLike"
+        variable = "dynamodb:LeadingKeys"
+        values   = local.target_audit_partitions
+      }
+    }
+  }
+
+  # Belt and braces: whatever is added to this role later, a target function can never write
+  # outside the audit partitions, and never update, delete or batch-write at all.
+  dynamic "statement" {
+    for_each = startswith(each.key, "target-") ? [1] : []
+
+    content {
+      sid       = "DenyConfigurationWrites"
+      effect    = "Deny"
+      actions   = ["dynamodb:PutItem"]
+      resources = [local.table_arn]
+
+      condition {
+        test     = "ForAnyValue:StringNotLike"
+        variable = "dynamodb:LeadingKeys"
+        values   = local.target_audit_partitions
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = startswith(each.key, "target-") ? [1] : []
+
+    content {
+      sid       = "DenyOtherWrites"
+      effect    = "Deny"
+      actions   = ["dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem", "dynamodb:TransactWriteItems"]
       resources = [local.table_arn, "${local.table_arn}/index/*"]
     }
   }

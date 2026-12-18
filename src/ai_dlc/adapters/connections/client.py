@@ -50,6 +50,24 @@ def _resolve(host: str, port: int) -> list[str]:
     return [item[4][0] for item in found]
 
 
+def resolve_public(host: str, port: int, resolve: Resolver = _resolve) -> list[str]:
+    """The addresses a connection to ``host`` may use: all of them public, or none.
+
+    One policy for every outbound connection a provider credential can travel on. An answer
+    that mixes a public and an internal address is refused whole, so a retry cannot land on
+    the internal one. Only port 443 is allowed.
+    """
+    if port != 443:
+        raise AddressNotAllowed("port")
+    try:
+        addresses = list(dict.fromkeys(resolve(host, port)))
+    except OSError:
+        raise httpcore.ConnectError("unresolved") from None
+    if not addresses or not all(is_public(address) for address in addresses):
+        raise AddressNotAllowed("address")
+    return addresses
+
+
 class PublicOnlyBackend(httpcore.NetworkBackend):
     """Connects only to public addresses, and to the address that was checked."""
 
@@ -59,16 +77,7 @@ class PublicOnlyBackend(httpcore.NetworkBackend):
         self._resolve, self._inner = resolve, inner or httpcore.SyncBackend()
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        if port != 443:
-            raise AddressNotAllowed("port")
-        try:
-            addresses = list(dict.fromkeys(self._resolve(host, port)))
-        except OSError:
-            raise httpcore.ConnectError("unresolved") from None
-        # All of them: an answer that mixes a public and an internal address is refused
-        # whole, so retrying cannot land on the internal one.
-        if not addresses or not all(is_public(address) for address in addresses):
-            raise AddressNotAllowed("address")
+        addresses = resolve_public(host, port, self._resolve)
         failure: Exception | None = None
         for address in addresses[:4]:
             try:

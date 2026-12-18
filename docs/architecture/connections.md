@@ -249,7 +249,16 @@ With durable configuration, a workspace is cloned from the provider its binding'
 names (`adapters/local_workspace/provider_source.py`), after the same `ConnectionRuntime`
 checks. Git receives the credential from a per-clone helper that is removed afterwards; it is
 never in the URL, the arguments, the environment or `.git/config`. The clone is shallow, over
-HTTPS only, with redirects, hooks and submodules off and pushing disabled. The capability's
+HTTPS only, with redirects, hooks and submodules off and pushing disabled.
+
+Git does not do its own DNS lookup. The clone host is resolved once, in the platform, under
+the policy the provider API client uses (every address must be public, port 443 only; an
+answer that mixes public and internal addresses is refused whole), and Git is told to connect
+to exactly those addresses (`http.curloptResolve`, Git 2.37 or newer; TLS still verifies the
+certificate against the host name). A name that later resolves to an internal address
+(rebinding) therefore changes nothing for that clone, and the next clone is a new decision.
+The materializer reads `git --version` before the first clone and refuses a Git that would
+ignore the option; the agent image build fails on a Git older than 2.37. The capability's
 role must be able to read `git-repository` secrets (`agent_secret_types`), and the secret's
 `allowed_hosts` must include the Git host (`github.com`, `bitbucket.org`), which differs from
 the API host.

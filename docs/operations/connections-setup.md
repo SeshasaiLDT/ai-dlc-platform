@@ -178,7 +178,13 @@ against fixtures shaped like its documented responses.
 * **Validation functions**: each reading only its own secret types and being denied others;
   the control plane being denied every secret; the knowledge validator reaching the database
   and nothing on the internet; the `dynamodb:LeadingKeys` condition admitting `GetItem` on
-  connection records.
+  connection records; the knowledge validator verifying the database certificate (the
+  control-plane image carries the Amazon RDS CA bundle next to the system CAs).
+* **Gateway target functions**: DynamoDB access limited by `dynamodb:LeadingKeys` to
+  configuration and approval reads and audit writes; writes to anything else (memberships,
+  initiative configuration, connections, approval decisions) denied. Confirm with the IAM
+  policy simulator that `PutItem` on `INIT#<id>#MEMBERS` is denied and on `INIT#<id>#AUDIT#<day>`
+  allowed, and that the conditions behave as intended with `TransactWriteItems` (denied).
 * **Workspace clone**: an authenticated HTTPS clone per provider, a 401 triggering the rotation
   retry, the image's `/bin/sh` and Git accepting the credential helper, and 60 seconds being
   enough for the repositories in scope.

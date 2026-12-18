@@ -6,6 +6,7 @@ the secret store and, where the exact invocation is asserted, the process runner
 """
 
 import logging
+import os
 import shutil
 import subprocess
 from datetime import UTC, datetime
@@ -115,12 +116,21 @@ class World:
         self.store.rotate(self.name, {**document, "allowed_hosts": self.hosts})
 
     def materializer(self, runner, cls=ProviderGitMaterializer, **options):
+        # DNS is never real in these tests: by default every host answers one public address.
+        options.setdefault("resolve", public_dns)
         return cls(self.runtime, runner, helper_root=self.helpers, **options)
 
     def run(self, runner, bound=None, *, initiative=INITIATIVE, branch="main", **options):
         self.materializer(runner, **options).materialize(
             bound or binding(), self.destination, self.home, branch, 30, initiative_id=initiative
         )
+
+
+PUBLIC = "140.82.112.4"
+
+
+def public_dns(host, port):
+    return [PUBLIC]
 
 
 class FakeGit:
@@ -132,7 +142,12 @@ class FakeGit:
         self.answers = []
         self.helpers = []
 
+    version = "git version 2.39.5\n"
+
     def run(self, argv, *, cwd, home, timeout_seconds, stdin=None, output_limit=8192):
+        if argv == ("git", "--version"):
+            self.versions = getattr(self, "versions", 0) + 1
+            return ProcessOutput(0, self.version, "", False, False, 1)
         self.calls.append(SimpleNamespace(argv=argv, cwd=cwd, home=home, timeout=timeout_seconds))
         setting = next(a for a in argv if a.startswith("credential.") and ".helper=!" in a)
         command = setting.split("=!", 1)[1]
@@ -262,6 +277,9 @@ def test_clone_invocation_is_exact_and_carries_no_credential(tmp_path, caplog):
     helper = git.helpers[0]
     assert call.argv == (
         "git",
+        # Git is told where the host is, so it does no lookup of its own.
+        "-c",
+        f"http.curloptResolve=+github.com:443:{PUBLIC}",
         "-c",
         "credential.helper=",
         "-c",
@@ -458,6 +476,8 @@ def test_helper_is_removed_when_the_runner_raises(tmp_path):
 
     class Timeout(FakeGit):
         def run(self, argv, **options):
+            if argv == ("git", "--version"):
+                return super().run(argv, **options)
             self.calls.append(argv)
             assert len(files_under(world.helpers)) == 3  # directory, secret, script
             raise WorkspaceFailure("EXECUTION_TIMEOUT")
@@ -698,3 +718,268 @@ def test_manager_forwards_the_workspace_initiative_and_cleans_up_on_refusal(tmp_
         )
     assert error.value.code == "RUNTIME_CONFIGURATION"
     assert [item.name for item in base.iterdir()] == [record.root.parent.name]
+
+
+# --- the clone connects only to addresses the platform validated -------------------------
+
+import http.server  # noqa: E402
+import threading  # noqa: E402
+
+from ai_dlc.adapters.local_workspace.provider_source import (  # noqa: E402
+    MINIMUM_GIT,
+    pinned_addresses,
+)
+
+SELF_HOSTED = "https://git.corp.example/api/v3"
+
+
+def pin_of(call):
+    values = [a for a in call.argv if a.startswith("http.curloptResolve=")]
+    assert len(values) == 1
+    return values[0].split("=", 1)[1]
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab", "bitbucket"])
+def test_a_public_repository_is_cloned_from_the_validated_address(tmp_path, provider):
+    world = World(
+        tmp_path,
+        provider=provider,
+        hosts=["api.github.com", "gitlab.com", "api.bitbucket.org", "github.com", "bitbucket.org"],
+    )
+    git, asked = FakeGit(), []
+
+    def dns(host, port):
+        asked.append((host, port))
+        return [PUBLIC]
+
+    world.run(git, binding(GitProvider(provider)), resolve=dns)
+    assert asked == [(GIT_HOST[provider], 443)]  # resolved once, here
+    (call,) = git.calls
+    assert pin_of(call) == f"+{GIT_HOST[provider]}:443:{PUBLIC}"
+    # Credential, redirect and protocol restrictions are unchanged.
+    for setting in ("http.followRedirects=false", "protocol.allow=never", "core.askPass="):
+        assert setting in call.argv
+    assert f"https://{GIT_HOST[provider]}/acme/billing.git" in call.argv
+
+
+def test_an_approved_self_hosted_endpoint_is_cloned_from_its_validated_addresses(tmp_path):
+    world = World(
+        tmp_path,
+        base_url=SELF_HOSTED,
+        hosts=["git.corp.example"],
+    )
+    world.runtime._catalog._allowed_hosts = ("git.corp.example",)
+    git, asked = FakeGit(), []
+
+    def dns(host, port):
+        asked.append(host)
+        return ["203.0.113.9", "2606:4700::1111"]  # documentation range aside, both global
+
+    # 203.0.113.0/24 is documentation space (not global); use real public ranges.
+    def dns(host, port):  # noqa: F811
+        asked.append(host)
+        return ["104.18.32.7", "2606:4700::6812:2007"]
+
+    world.run(
+        git, resolve=dns, url_builder=lambda e, b: "https://git.corp.example/acme/billing.git"
+    )
+    assert asked == ["git.corp.example"]
+    assert pin_of(git.calls[0]) == "+git.corp.example:443:104.18.32.7,[2606:4700::6812:2007]"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ["10.0.0.5"],
+        ["127.0.0.1"],
+        ["169.254.169.254"],
+        ["192.168.1.10"],
+        ["100.64.0.1"],
+        ["::1"],
+        ["fd00::1"],
+        ["::ffff:10.0.0.1"],
+        [],
+        # Mixed: one public and one internal address. Refused whole, never "the public one".
+        [PUBLIC, "10.0.0.5"],
+        ["10.0.0.5", PUBLIC],
+        [PUBLIC, "169.254.169.254"],
+        [PUBLIC, "::1"],
+    ],
+)
+def test_a_host_that_resolves_to_a_private_address_is_never_cloned(tmp_path, answer):
+    world, git = World(tmp_path), FakeGit()
+    with pytest.raises(WorkspaceFailure) as error:
+        world.run(git, resolve=lambda host, port: answer)
+    assert error.value.code == "RUNTIME_CONFIGURATION"
+    assert git.calls == [] and getattr(git, "versions", 0) == 0
+    assert files_under(world.helpers) == [] and not world.destination.exists()
+    assert TOKEN not in str(error.value)
+
+
+def test_an_unresolvable_host_is_a_content_free_configuration_failure(tmp_path):
+    world, git = World(tmp_path), FakeGit()
+
+    def broken(host, port):
+        raise OSError("Name or service not known: github.com")
+
+    with pytest.raises(WorkspaceFailure) as error:
+        world.run(git, resolve=broken)
+    assert error.value.code == "RUNTIME_CONFIGURATION" and str(error.value) == (
+        "RUNTIME_CONFIGURATION"
+    )
+    assert "github.com" not in repr(error.value) and error.value.__cause__ is None
+    assert git.calls == []
+
+
+def test_dns_rebinding_cannot_change_where_git_connects(tmp_path):
+    """The name answers a public address to the platform's check and an internal one to any
+    later lookup. Git is given the first and never looks the name up."""
+    world, git = World(tmp_path), FakeGit()
+    answers = [[PUBLIC], ["169.254.169.254"], ["10.0.0.5"]]
+    lookups = []
+
+    def rebinding(host, port):
+        lookups.append(host)
+        return answers.pop(0)
+
+    world.run(git, resolve=rebinding)
+    assert lookups == ["github.com"]  # one lookup in total, before Git starts
+    assert pin_of(git.calls[0]) == f"+github.com:443:{PUBLIC}"
+    assert "169.254.169.254" not in " ".join(git.calls[0].argv)
+    # The next clone is a new decision under the new answer: refused.
+    (tmp_path / "second").mkdir()
+    world2 = World(tmp_path / "second")
+    git2 = FakeGit()
+    with pytest.raises(WorkspaceFailure):
+        world2.run(git2, resolve=rebinding)
+    assert git2.calls == []
+
+
+def test_a_rotated_credential_retry_is_pinned_again_to_a_fresh_validation(tmp_path):
+    world = World(tmp_path)
+
+    class Rotating(FakeGit):
+        def run(self, argv, **options):
+            if argv != ("git", "--version") and len(self.calls) == 0:
+                world.put({"token": ROTATED})
+            return super().run(argv, **options)
+
+    git = Rotating("rejected", "ok")
+    addresses = iter([[PUBLIC], ["104.18.32.7"]])
+    world.run(git, resolve=lambda host, port: next(addresses))
+    assert [pin_of(call) for call in git.calls] == [
+        f"+github.com:443:{PUBLIC}",
+        "+github.com:443:104.18.32.7",
+    ]
+
+
+@pytest.mark.parametrize(
+    "version", ["git version 2.36.9\n", "git version 1.9.1\n", "garbage\n", ""]
+)
+def test_a_git_that_would_ignore_the_pin_is_refused(tmp_path, version):
+    world, git = World(tmp_path), FakeGit()
+    git.version = version
+    with pytest.raises(WorkspaceFailure) as error:
+        world.run(git)
+    assert error.value.code == "RUNTIME_CONFIGURATION" and git.calls == []
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "git version 2.37.0\n",
+        "git version 2.39.5\n",
+        "git version 2.47.2 (Apple Git-1)\n",
+        "git version 3.0.1\n",
+    ],
+)
+def test_a_git_with_the_option_is_accepted_and_checked_once(tmp_path, version):
+    world, git = World(tmp_path), FakeGit()
+    git.version = version
+    materializer = world.materializer(git)
+    for index in range(2):
+        destination = world.container / f"repo{index}"
+        materializer.materialize(
+            binding(), destination, world.home, "main", 30, initiative_id=INITIATIVE
+        )
+    assert len(git.calls) == 2 and git.versions == 1
+
+
+def test_the_agent_images_git_floor_is_the_one_the_code_requires():
+    text = (
+        Path(__file__).resolve().parents[1] / "infrastructure/images/agent.Dockerfile"
+    ).read_text()
+    assert MINIMUM_GIT == (2, 37)
+    assert (
+        "2.37" in text
+        and "sort -V" in text
+        and "apt-get install -y --no-install-recommends git" in text
+    )
+
+
+def test_pinned_addresses_format():
+    assert pinned_addresses("a.example.com", ["1.2.3.4"]) == "+a.example.com:443:1.2.3.4"
+    assert pinned_addresses("a.example.com", ["1.2.3.4", "2606:4700::1"]) == (
+        "+a.example.com:443:1.2.3.4,[2606:4700::1]"
+    )
+
+
+def test_the_installed_git_accepts_the_version_check_and_the_option(tmp_path):
+    runner = SafeProcessRunner({"git": GIT})
+    home = tmp_path / "home"
+    home.mkdir()
+    world = World(tmp_path)
+    materializer = world.materializer(runner)
+    materializer._require_pinning_git(tmp_path, home)  # the real Git, via the real runner
+    assert materializer._git_checked is True
+
+
+class Recorder(http.server.BaseHTTPRequestHandler):
+    seen: list[str] = []
+
+    def do_GET(self):  # noqa: N802
+        Recorder.seen.append(self.headers.get("Host", ""))
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def test_real_git_connects_to_the_pinned_address_and_does_no_lookup_of_its_own(tmp_path):
+    """The mechanism itself, with the Git that is installed: a name that cannot resolve is
+    reached only because Git was told its address, and the request still names the host."""
+    server = http.server.HTTPServer(("127.0.0.1", 0), Recorder)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    Recorder.seen = []
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    url = f"http://pinned.invalid:{port}/acme/billing.git"
+
+    def ls(*options):
+        return subprocess.run(
+            [str(GIT), *options, "ls-remote", url],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+
+    try:
+        unpinned = ls()
+        assert unpinned.returncode != 0 and Recorder.seen == []  # .invalid never resolves
+        pinned = ls("-c", f"http.curloptResolve=+pinned.invalid:{port}:127.0.0.1")
+        assert pinned.returncode != 0  # the server answers 404, but it was reached
+        assert Recorder.seen and set(Recorder.seen) == {f"pinned.invalid:{port}"}
+    finally:
+        server.shutdown()
+        server.server_close()

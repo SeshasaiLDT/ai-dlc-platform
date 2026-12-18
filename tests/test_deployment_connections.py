@@ -92,11 +92,60 @@ class Invocations:
         return {"Attributes": found} if found else {}
 
 
+ACCESS: list[tuple[str, str, str | None, str | None]] = []
+
+
+def _partitions(method: str, kwargs: dict) -> list[tuple[str, str | None]]:
+    """(partition key, index) of every item a call to the operational table touches."""
+    if method == "get_item" or method == "delete_item" or method == "update_item":
+        return [(kwargs["Key"]["pk"]["S"], None)]
+    if method == "put_item":
+        return [(kwargs["Item"]["pk"]["S"], None)]
+    if method == "query":
+        return [(kwargs["ExpressionAttributeValues"][":h"]["S"], kwargs.get("IndexName"))]
+    if method == "transact_write_items":
+        found = []
+        for operation in kwargs["TransactItems"]:
+            ((kind, body),) = operation.items()
+            key = body.get("Key") or body["Item"]
+            found.append((key["pk"]["S"], None))
+        return found
+    raise AssertionError(f"unrecorded DynamoDB call {method}")
+
+
 class Clients:
-    """The world's AWS clients, with the invocation table routed to its own double."""
+    """The world's AWS clients, with the invocation table routed to its own double.
+
+    Every call to the operational table is recorded as (method, table, partition, index), so
+    the IAM policy of a target function can be checked against what the code really does."""
 
     def __init__(self, dynamodb, invocations: Invocations) -> None:
         self._dynamodb, self._invocations = dynamodb, invocations
+
+    def _record(self, method: str, kwargs: dict) -> None:
+        table = kwargs.get("TableName")
+        if table == DURABLE["AIDLC_DEPLOY_INVOCATION_TABLE"]:
+            return
+        if method == "transact_write_items":
+            table = kwargs["TransactItems"][0][next(iter(kwargs["TransactItems"][0]))]["TableName"]
+        for partition, index in _partitions(method, kwargs):
+            ACCESS.append((method, table, partition, index))
+
+    def get_item(self, **kwargs):
+        self._record("get_item", kwargs)
+        return self._dynamodb.get_item(**kwargs)
+
+    def query(self, **kwargs):
+        self._record("query", kwargs)
+        return self._dynamodb.query(**kwargs)
+
+    def transact_write_items(self, **kwargs):
+        self._record("transact_write_items", kwargs)
+        return self._dynamodb.transact_write_items(**kwargs)
+
+    def update_item(self, **kwargs):
+        self._record("update_item", kwargs)
+        return self._dynamodb.update_item(**kwargs)
 
     def __getattr__(self, name):
         return getattr(self._dynamodb, name)
@@ -104,11 +153,13 @@ class Clients:
     def put_item(self, **kwargs):
         if kwargs["TableName"] == DURABLE["AIDLC_DEPLOY_INVOCATION_TABLE"]:
             return self._invocations.put_item(**kwargs)
+        self._record("put_item", kwargs)
         return self._dynamodb.put_item(**kwargs)
 
     def delete_item(self, **kwargs):
         if kwargs["TableName"] == DURABLE["AIDLC_DEPLOY_INVOCATION_TABLE"]:
             return self._invocations.delete_item(**kwargs)
+        self._record("delete_item", kwargs)
         return self._dynamodb.delete_item(**kwargs)
 
 
@@ -537,3 +588,100 @@ def test_the_transport_reads_an_event_stream_reply_and_text_content():
     ) == {"ok": 2}
     with pytest.raises(GatewayTransportError):
         transport(lambda request: stream).invoke("other_tool", {}, context=CONTEXT, message_id="m")
+
+
+def target_policy():
+    """The partition-key patterns the Terraform grants a Gateway target function, by statement."""
+    import re
+
+    text = (
+        Path(__file__).resolve().parents[1] / "infrastructure/terraform/platform/connections.tf"
+    ).read_text()
+    found = {}
+    for name in ("configuration", "approval", "audit"):
+        block = re.search(rf"target_{name}_partitions\s*=\s*\[(.*?)\]", text, re.S)
+        found[name] = re.findall(r'"([^"]+)"', block.group(1))
+    return found
+
+
+def test_everything_a_target_function_does_in_the_operational_table_is_inside_its_iam_grant(
+    world, github, monkeypatch
+):
+    """Run the real target code (allowed, denied and approved tool calls) against the recording
+    table double, then check every item it touched against the policy Terraform grants."""
+    from fnmatch import fnmatchcase
+
+    from ai_dlc.application.tool_policy import GitOperation, GitTarget, ToolPolicyRequest
+    from ai_dlc.deployment.approvals import approval_repository, approval_service
+    from ai_dlc.domain.identity import InitiativeMembership, Role
+
+    connect(world)
+    runtime, context, _ = gateway(world, github, monkeypatch)
+    platform = world.platform
+    dana = Principal("dana", "oidc")
+    service = approval_service(platform, approval_repository(platform))
+    profile = platform.initiatives.get(INITIATIVE).profile
+    record = service.request_approval(
+        ToolPolicyRequest(dana, INITIATIVE, GitOperation.LIST_BRANCHES, GitTarget("travel-api")),
+        profile=profile,
+        request_key="task-9:list-branches",
+        initiative_revision=context.initiative_revision,
+    )
+    platform.memberships.put_membership(
+        InitiativeMembership("rita", INITIATIVE, (Role.REVIEWER,)), expected_version=None
+    )
+    service.approve(
+        record.approval_id,
+        Principal("rita", "oidc"),
+        profile=profile,
+        expected_version=record.version,
+    )
+    runtime, _, _ = gateway(world, github, monkeypatch)  # a cold target function
+
+    def selection(approval_id=None):
+        return platform.contexts.resolve(
+            AuthenticatedRuntimeSelection(
+                dana, INITIATIVE, ENVIRONMENT, "trace-9", approval_id=approval_id
+            )
+        )
+
+    ACCESS.clear()  # from here on, only what the target function does
+    outcomes = [
+        runtime.invoke(
+            "git_remote_get_repository", {"repository_id": "travel-api"}, context=selection()
+        ),
+        runtime.invoke(
+            "git_remote_list_branches", {"repository_id": "travel-api"}, context=selection()
+        ),
+        runtime.invoke(
+            "git_remote_list_branches",
+            {"repository_id": "travel-api"},
+            context=selection(record.approval_id),
+        ),
+        runtime.invoke(
+            "git_remote_list_branches",
+            {"repository_id": "travel-api"},
+            context=selection("no-such-approval"),
+        ),
+    ]
+    assert [item["outcome"] == "success" for item in outcomes] == [True, False, True, False]
+
+    policy = target_policy()
+    reads = policy["configuration"] + policy["approval"]
+    touched = set(ACCESS)
+    assert touched
+    for method, _table, partition, index in touched:
+        assert index is None, (method, partition)  # no index is granted
+        if method in {"get_item", "query"}:
+            assert any(fnmatchcase(partition, pattern) for pattern in reads), (method, partition)
+        else:
+            # The only write is an audit event, to an audit partition.
+            assert method == "put_item", (method, partition)
+            assert any(fnmatchcase(partition, pattern) for pattern in policy["audit"]), partition
+    # What the grant is for, and nothing broader, was exercised.
+    assert {m for m, *_ in touched} == {"get_item", "put_item"}
+    seen = {partition.replace(INITIATIVE, "<initiative>") for _, _, partition, _ in touched}
+    assert any(item.endswith("#CONFIG") for item in seen)
+    assert any(item.endswith("#MEMBERS") for item in seen)
+    assert any("#TOOLAPPROVAL#" in item for item in seen)
+    assert any("#AUDIT#" in item for item in seen)

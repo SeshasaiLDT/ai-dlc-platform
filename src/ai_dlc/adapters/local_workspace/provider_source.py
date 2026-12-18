@@ -9,6 +9,12 @@ never placed in the URL, the argument list, the process environment, ``.git/conf
 message. Redirects are not followed, so the credential cannot travel to another host, and the
 helper is configured for the clone host only.
 
+The clone host is resolved here, once, under the policy every provider API call uses (all
+addresses public, port 443), and Git is told to connect to exactly those addresses
+(``http.curloptResolve``), so it never does a lookup of its own: a DNS answer that changes
+between our check and Git's connection, or one that includes an internal address, cannot
+redirect the credential. TLS still verifies the certificate against the host name.
+
 After the clone the ``origin`` remote holds the plain URL and a disabled push URL. The
 workspace keeps no way to authenticate: a later fetch or push from it has no credential.
 """
@@ -21,10 +27,18 @@ import shutil
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from re import fullmatch
+from re import DOTALL, fullmatch
 from time import monotonic
 from urllib.parse import urlsplit
 
+import httpcore
+
+from ai_dlc.adapters.connections.client import (
+    AddressNotAllowed,
+    Resolver,
+    _resolve,
+    resolve_public,
+)
 from ai_dlc.application.connections.ports import ConnectionEndpoint
 from ai_dlc.application.connections.runtime import ConnectionRuntime, ConnectionUnavailable
 from ai_dlc.application.local_workspace.models import valid_branch
@@ -205,11 +219,30 @@ class CredentialHelper:
             raise WorkspaceFailure("EXECUTION_FAILED")
 
 
-def git_options(url: str, helper_command: str, protocol: str = "https") -> tuple[str, ...]:
+#: ``http.curloptResolve`` (libcurl's CURLOPT_RESOLVE, per host) arrived in Git 2.37.
+MINIMUM_GIT = (2, 37)
+
+
+def pinned_addresses(host: str, addresses: list[str]) -> str:
+    """``http.curloptResolve`` value: libcurl is told the addresses of ``host`` and never asks
+    DNS. ``+`` keeps the entry for the life of the process, so it cannot expire mid-clone and
+    fall back to a lookup. IPv6 addresses are bracketed. TLS is still negotiated for, and the
+    certificate verified against, ``host``."""
+    formatted = ",".join(f"[{item}]" if ":" in item else item for item in addresses)
+    return f"+{host}:443:{formatted}"
+
+
+def git_options(
+    url: str,
+    helper_command: str,
+    protocol: str = "https",
+    pin: str | None = None,
+) -> tuple[str, ...]:
     """Per-invocation configuration; none of it is written to the cloned repository."""
     parts = urlsplit(url)
     scope = f"{parts.scheme}://{parts.netloc}"
     return (
+        *(("-c", f"http.curloptResolve={pin}") if pin else ()),
         # Drop any inherited helper, then answer for the clone host only.
         "-c",
         "credential.helper=",
@@ -248,12 +281,15 @@ class ProviderGitMaterializer:
         *,
         helper_root: Path | None = None,
         url_builder: UrlBuilder = clone_url,
+        resolve: Resolver = _resolve,
     ) -> None:
         root = Path(tempfile.gettempdir()) if helper_root is None else helper_root
         self._helper_root = root.resolve(strict=True)
         if not self._helper_root.is_dir():
             raise ValueError("credential helper root must be a directory")
         self._connections, self._runner, self._url = connections, runner, url_builder
+        self._resolve = resolve
+        self._git_checked = False
 
     def materialize(
         self,
@@ -324,6 +360,17 @@ class ProviderGitMaterializer:
             ):
                 raise _misconfigured()
         username, password = basic_credential(binding.provider, secret)
+        pin = None
+        if parts.scheme == "https":
+            # Git would otherwise do its own DNS lookup, after ours, and could be answered
+            # differently (rebinding) or with an internal address. Resolve once here under
+            # the same policy as every provider API call, and make Git connect to exactly
+            # those addresses.
+            try:
+                pin = pinned_addresses(host, resolve_public(host, 443, self._resolve))
+            except (AddressNotAllowed, httpcore.ConnectError):
+                raise _misconfigured() from None
+            self._require_pinning_git(destination.parent, home)
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise WorkspaceFailure("EXECUTION_TIMEOUT")
@@ -337,7 +384,7 @@ class ProviderGitMaterializer:
             result = self._runner.run(
                 (
                     "git",
-                    *git_options(url, helper.command, self._protocol),
+                    *git_options(url, helper.command, self._protocol, pin),
                     "clone",
                     "--quiet",
                     "--depth",
@@ -372,6 +419,23 @@ class ProviderGitMaterializer:
         if "not found" in stderr:
             raise WorkspaceFailure("RESOURCE_NOT_FOUND")
         raise WorkspaceFailure("EXECUTION_FAILED")
+
+    def _require_pinning_git(self, cwd: Path, home: Path) -> None:
+        """Refuse to clone with a Git that would ignore the pinned addresses.
+
+        An older Git silently ignores an unknown ``-c`` option and would resolve the name
+        itself, so the version is checked rather than assumed. The agent image installs
+        Debian's Git (2.39 or newer); its Dockerfile asserts the same floor at build time.
+        """
+        if self._git_checked:
+            return
+        result = self._runner.run(("git", "--version"), cwd=cwd, home=home, timeout_seconds=10)
+        match = fullmatch(r"git version (\d+)\.(\d+)(?:\.\d+)?.*", result.stdout.strip(), DOTALL)
+        if result.exit_code != 0 or match is None:
+            raise WorkspaceFailure("RUNTIME_CONFIGURATION")
+        if (int(match.group(1)), int(match.group(2))) < MINIMUM_GIT:
+            raise WorkspaceFailure("RUNTIME_CONFIGURATION")
+        self._git_checked = True
 
     @staticmethod
     def _check_clean(destination: Path, password: str) -> None:
