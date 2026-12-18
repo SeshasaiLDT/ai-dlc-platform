@@ -339,12 +339,44 @@ def test_denied_or_missing_database_credentials_fail_retrieval_closed(world):
     assert SECRET_NAME not in json.dumps(done) and "AccessDenied" not in json.dumps(done)
 
 
-def test_the_control_plane_is_composed_without_any_secret_store():
-    import inspect
-
+@pytest.mark.parametrize(
+    ("store", "expected"), [(None, False), ("seed", False), ("dynamodb", True)]
+)
+def test_the_control_plane_has_a_secret_store_only_when_it_administers_connections(
+    monkeypatch, store, expected
+):
+    """By default the control plane is composed without any secret store. It gets one only
+    when configuration is administered there, to validate the connections it manages."""
     from ai_dlc.deployment import lambda_entry
 
-    assert "secretsmanager" not in inspect.getsource(lambda_entry)
+    asked: list[tuple[str, ...]] = []
+
+    class Stop(Exception):
+        pass
+
+    def clients(region, *names):
+        asked.append(names)
+        raise Stop
+
+    monkeypatch.setattr(lambda_entry, "boto_clients", clients)
+    environ = {
+        "AIDLC_DEPLOY_ENVIRONMENT": "staging",
+        "AIDLC_DEPLOY_BUILD_ID": "b1",
+        "AIDLC_DEPLOY_REGION": "us-east-1",
+        "AIDLC_DEPLOY_TABLE_NAME": "aidlc-staging",
+        "AIDLC_DEPLOY_PAYLOAD_BUCKET": "payloads",
+        "AIDLC_DEPLOY_ARTIFACT_BUCKETS": '{"artifacts": "artifacts"}',
+        "AIDLC_DEPLOY_OIDC_ISSUER": "https://idp.staging.test/pool",
+        "AIDLC_DEPLOY_OIDC_JWKS_URI": "https://idp.staging.test/pool/.well-known/jwks.json",
+        "AIDLC_DEPLOY_OIDC_AUDIENCES": "client",
+        "AIDLC_DEPLOY_SEED_URI": "s3://config/seed/staging.json",
+        "AIDLC_DEPLOY_AGENT_ENDPOINTS": "{}",
+        **({} if store is None else {"AIDLC_DEPLOY_CONFIGURATION_STORE": store}),
+    }
+    monkeypatch.setattr(lambda_entry.os, "environ", environ)
+    with pytest.raises(Stop):
+        lambda_entry._build()
+    assert ("secretsmanager" in asked[0]) is expected
 
 
 # -- nothing secret-shaped is committed -----------------------------------------------------------

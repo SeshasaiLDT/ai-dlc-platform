@@ -1,13 +1,17 @@
 # The platform API: API Gateway HTTP API -> Lambda (container image) -> control plane.
 #
 # The function validates every bearer token itself; the gateway's JWT authorizer is an extra
-# gate in front of it, not the authorization. It has no access to connection secrets or the
-# database. Long-running work (task.resume) is handed to an asynchronous invocation of the
-# same function, so the browser's request returns at once and polls task.status.
+# gate in front of it, not the authorization. With seed configuration it has no access to
+# connection secrets. With configuration_store = "dynamodb" it administers connections, so it
+# reads connection secrets (to validate them against the provider, never to return them) and
+# lists Bedrock models; it still has no network path to the knowledge database. Long-running
+# work (task.resume) is handed to an asynchronous invocation of the same function, so the
+# browser's request returns at once and polls task.status.
 
 locals {
   function_name     = "${local.name}-control-plane"
   function_arn      = "arn:${local.partition}:lambda:${var.region}:${var.account_id}:function:${local.function_name}"
+  durable_config    = var.configuration_store == "dynamodb"
   control_plane_uri = local.control_plane_enabled ? "${aws_ecr_repository.this["control-plane"].repository_url}@${var.control_plane_image_digest}" : null
 }
 
@@ -82,6 +86,44 @@ data "aws_iam_policy_document" "control_plane" {
     actions   = ["lambda:InvokeFunction"]
     resources = [local.function_arn]
   }
+
+  # Connection administration: validate a connection with its own secret.
+  dynamic "statement" {
+    for_each = local.durable_config ? [1] : []
+
+    content {
+      sid       = "ConnectionSecrets"
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = ["arn:${local.partition}:secretsmanager:${var.region}:${var.account_id}:secret:${local.secret_path}/*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = local.durable_config ? [1] : []
+
+    content {
+      sid       = "ConnectionSecretKey"
+      actions   = ["kms:Decrypt"]
+      resources = [aws_kms_key.data.arn]
+
+      condition {
+        test     = "StringEquals"
+        variable = "kms:ViaService"
+        values   = ["secretsmanager.${var.region}.amazonaws.com"]
+      }
+    }
+  }
+
+  # Model configuration: what Bedrock offers in this region. Listing only; no invocation.
+  dynamic "statement" {
+    for_each = local.durable_config ? [1] : []
+
+    content {
+      sid       = "ModelInventory"
+      actions   = ["bedrock:ListFoundationModels", "bedrock:ListInferenceProfiles"]
+      resources = ["*"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "control_plane" {
@@ -104,21 +146,24 @@ resource "aws_lambda_function" "control_plane" {
 
   environment {
     variables = {
-      AIDLC_DEPLOY_ENVIRONMENT       = var.environment
-      AIDLC_DEPLOY_BUILD_ID          = var.build_id
-      AIDLC_DEPLOY_REGION            = var.region
-      AIDLC_DEPLOY_TABLE_NAME        = local.table_name
-      AIDLC_DEPLOY_PAYLOAD_BUCKET    = aws_s3_bucket.this["payload"].id
-      AIDLC_DEPLOY_ARTIFACT_BUCKETS  = jsonencode(local.artifact_buckets)
-      AIDLC_DEPLOY_OIDC_ISSUER       = local.oidc_issuer
-      AIDLC_DEPLOY_OIDC_JWKS_URI     = local.oidc_jwks_uri
-      AIDLC_DEPLOY_OIDC_AUDIENCES    = local.oidc_client_id
-      AIDLC_DEPLOY_IDENTITY_PROVIDER = local.identity_provider
-      AIDLC_DEPLOY_SEED_URI          = local.seed_uri
-      AIDLC_DEPLOY_SECRET_PREFIX     = var.secret_prefix
-      AIDLC_DEPLOY_AGENT_ENDPOINTS   = jsonencode(local.agent_endpoints)
-      AIDLC_DEPLOY_AGENT_RUNTIMES    = jsonencode(local.agent_runtime_ids)
-      AIDLC_DEPLOY_FUNCTION_NAME     = local.function_name
+      AIDLC_DEPLOY_ENVIRONMENT         = var.environment
+      AIDLC_DEPLOY_BUILD_ID            = var.build_id
+      AIDLC_DEPLOY_REGION              = var.region
+      AIDLC_DEPLOY_TABLE_NAME          = local.table_name
+      AIDLC_DEPLOY_PAYLOAD_BUCKET      = aws_s3_bucket.this["payload"].id
+      AIDLC_DEPLOY_ARTIFACT_BUCKETS    = jsonencode(local.artifact_buckets)
+      AIDLC_DEPLOY_OIDC_ISSUER         = local.oidc_issuer
+      AIDLC_DEPLOY_OIDC_JWKS_URI       = local.oidc_jwks_uri
+      AIDLC_DEPLOY_OIDC_AUDIENCES      = local.oidc_client_id
+      AIDLC_DEPLOY_IDENTITY_PROVIDER   = local.identity_provider
+      AIDLC_DEPLOY_SEED_URI            = local.seed_uri
+      AIDLC_DEPLOY_SECRET_PREFIX       = var.secret_prefix
+      AIDLC_DEPLOY_AGENT_ENDPOINTS     = jsonencode(local.agent_endpoints)
+      AIDLC_DEPLOY_AGENT_RUNTIMES      = jsonencode(local.agent_runtime_ids)
+      AIDLC_DEPLOY_FUNCTION_NAME       = local.function_name
+      AIDLC_DEPLOY_CONFIGURATION_STORE = var.configuration_store
+      AIDLC_DEPLOY_PLATFORM_ADMINS     = join(",", var.platform_admins)
+      AIDLC_DEPLOY_CONNECTION_HOSTS    = join(",", var.connection_hosts)
     }
   }
 

@@ -66,6 +66,6 @@ Error messages never include the secret's name, the alias, or the SDK's message.
 
 ## Not covered yet
 
-- Git, Jira and ServiceNow credentials: the containers and IAM paths are ready, the connectors are not.
+- Git, Jira and ServiceNow credentials are read by the live adapters ([connections](../architecture/connections.md)) and, for validation only, by the control plane when configuration is administered (`configuration_store = "dynamodb"`); in the default mode the control plane still cannot read any connection secret. The Gateway target functions that use them at run time are not in Terraform yet.
 - Automatic rotation schedules (Secrets Manager rotation functions). Rotation is operator-run.
 - Observed IAM denial in AWS. The denial path is tested against a double that raises the SDK's error.

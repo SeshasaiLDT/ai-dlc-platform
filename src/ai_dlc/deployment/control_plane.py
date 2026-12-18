@@ -5,10 +5,18 @@ workspaces, sessions, tasks, planning, durable execution and recovery, artifacts
 metrics and the audit view, all on the shared DynamoDB table and S3 buckets, and the
 orchestrator's A2A calls to the hosted agents.
 
-What is deliberately not wired, so the host answers ``503 <service>_not_configured`` instead of
-pretending: initiative and membership administration and approval review. Their stores are
-process-local today (see ``seed.py``); changing them in one Lambda environment would change
-nothing anywhere else.
+Configuration has two modes (``AIDLC_DEPLOY_CONFIGURATION_STORE``):
+
+* ``seed`` (default): initiatives, memberships, bindings and model deployments are read-only,
+  from the seed. Administration, connections and model configuration answer
+  ``503 <service>_not_configured`` instead of pretending: changing a process-local store in one
+  Lambda environment would change nothing anywhere else.
+* ``dynamodb``: they are durable in the operational table and administered through the
+  console: initiative configuration and memberships, connections and their assignments, and
+  model deployments. Connection checks call the providers and read connection secrets, so
+  this mode needs the Secrets Manager client and outbound HTTPS to the approved hosts.
+
+Approval review is not wired in either mode: its store is still process-local.
 """
 
 from __future__ import annotations
@@ -22,13 +30,20 @@ from time import monotonic
 from a2a.client import ClientCallContext
 
 from ai_dlc.adapters.agent_registry.in_memory import InMemoryAgentRegistryRepository
+from ai_dlc.adapters.connections.client import provider_http_client
+from ai_dlc.adapters.connections.pgvector_probe import PgVectorProbe
+from ai_dlc.adapters.connections.probes import attach_live_probes
+from ai_dlc.adapters.knowledge.pgvector import pg8000_connect
+from ai_dlc.adapters.model_registry.bedrock_inventory import BedrockModelInventory
 from ai_dlc.adapters.orchestrator.host import Dependencies, RuntimeApp
 from ai_dlc.application.agent_registry import AgentRegistry
 from ai_dlc.application.agent_registry.models import AgentHealth
 from ai_dlc.application.capability_agents.catalog import capability_manifest
+from ai_dlc.application.console.connections import RetrievalView
 from ai_dlc.application.observability.logs import SpanLogSink
 from ai_dlc.application.observability.metrics import EmfMetricSink
 from ai_dlc.application.orchestrator.service import Orchestrator, a2a_transport
+from ai_dlc.application.resource_bindings import ResourceType
 from ai_dlc.application.routing import DeterministicRouter
 from ai_dlc.composition.console import build_console_services
 from ai_dlc.composition.operational import build_operational_state
@@ -119,7 +134,46 @@ class BearerScope:
             _BEARER.reset(token)
 
 
-def build_control_plane(platform: Platform, *, client_factory=None, probe=None) -> BearerScope:
+def connection_services(platform: Platform, state, *, http_clients=None, connect=None) -> dict:
+    """Connection and model administration, only over durable, shared configuration."""
+    config, clients = platform.config, platform.clients
+    if platform.connections is None or clients.secretsmanager is None:
+        return {}
+    catalog = platform.connection_catalog
+    attach_live_probes(catalog, http_clients or provider_http_client)
+    catalog.attach_probe("pgvector", PgVectorProbe(connect or pg8000_connect))
+    settings = config.retrieval_settings
+    return dict(
+        connections=platform.connections,
+        connection_catalog=catalog,
+        # Every connection type an administrator can validate; nothing else is readable.
+        connection_secrets=platform.secrets(
+            ResourceType.GIT_REPOSITORY,
+            ResourceType.JIRA,
+            ResourceType.SERVICENOW,
+            ResourceType.KNOWLEDGE,
+        ),
+        bindings=platform.bindings,
+        retrieval=RetrievalView(
+            mode=config.retrieval_mode,
+            reranking=config.rerank_model_arn is not None,
+            embedding_profile=config.embedding_profile,
+            embedding_dimensions=config.embedding_dimensions,
+            candidates_per_leg=settings.candidates_per_leg,
+            rerank_candidates=settings.rerank_candidates,
+        ),
+        model_admin=platform.model_admin,
+        model_reader=platform.model_registry,
+        model_inventory=BedrockModelInventory(clients.bedrock, region=config.region)
+        if clients.bedrock is not None
+        else None,
+        audit_store=state.audit.store,
+    )
+
+
+def build_control_plane(
+    platform: Platform, *, client_factory=None, probe=None, http_clients=None, connect=None
+) -> BearerScope:
     config, clients = platform.config, platform.clients
     registry = AgentRegistry(InMemoryAgentRegistryRepository())
     agents = {}
@@ -165,6 +219,7 @@ def build_control_plane(platform: Platform, *, client_factory=None, probe=None) 
         workspaces=state.workspaces,
         artifacts=state.artifacts,
         audit=state.audit,
+        **connection_services(platform, state, http_clients=http_clients, connect=connect),
     )
     app = RuntimeApp(
         Dependencies(
@@ -182,6 +237,9 @@ def build_control_plane(platform: Platform, *, client_factory=None, probe=None) 
             routing=console.routing,
             approval_review=console.approval_review,
             administration=console.administration,
+            connections=console.connections,
+            models=console.models,
+            platform_audit=console.platform_audit,
             tracer=state.tracer,
         )
     )

@@ -886,8 +886,10 @@ def test_the_agent_entry_point_builds_the_retrieval_client_from_the_embedding_ti
     )
     monkeypatch.setattr(agents, "rerank_client", lambda region, ms: "rerank")
     monkeypatch.setattr(agents, "load_seed", lambda uri, s3_client: "seed")
-    monkeypatch.setattr(agents, "build_platform", lambda config, seed, clients: clients)
-    monkeypatch.setattr(agents, "build_agent_dependencies", lambda clients: seen.update(c=clients))
+    monkeypatch.setattr(agents, "build_platform", lambda config, seed, clients, **_: clients)
+    monkeypatch.setattr(
+        agents, "build_agent_dependencies", lambda clients, **_: seen.update(c=clients)
+    )
     environ = BASE | {
         "AIDLC_DEPLOY_EMBEDDING_MODEL_ID": "cohere.embed-v4:0",
         "AIDLC_DEPLOY_RETRIEVAL_MODE": "hybrid",

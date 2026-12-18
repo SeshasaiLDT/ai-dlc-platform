@@ -307,6 +307,8 @@ class StagingWorld:
         rerank=None,
         connect=None,
         connection: dict | None = None,
+        http_clients=None,
+        gateway_transport=None,
     ) -> None:
         """``connect`` switches knowledge to the deployed composition over a real database:
         the agents then build their own search, embedder, reranker and hybrid retriever from
@@ -378,6 +380,7 @@ class StagingWorld:
                 self.platform,
                 vector_search=self.search,
                 workspace_root=tmp_path / "workspaces",
+                gateway_transport=gateway_transport,
                 **({} if connect is None else {"connect": connect}),
             )
             host = CapabilityHost(
@@ -393,8 +396,13 @@ class StagingWorld:
             self.hosts[capability] = host
             self.dispatch.add(host_name, host.app)
         self.health = {capability: "healthy" for capability in Capability}
+        self.http_clients = http_clients
         self.app = build_control_plane(
-            self.platform, client_factory=self.client, probe=lambda c: self.health[c]
+            self.platform,
+            client_factory=self.client,
+            probe=lambda c: self.health[c],
+            http_clients=http_clients,
+            connect=lambda secret, timeout=10: self.postgres.connect(secret),
         )
         self.detached: list[dict] = []
         self._detach = detach
@@ -403,7 +411,11 @@ class StagingWorld:
     def environment(self, app=None) -> LambdaAdapter:
         """Another Lambda execution environment: a cold start over the same durable state."""
         app = app or build_control_plane(
-            self.platform, client_factory=self.client, probe=lambda c: self.health[c]
+            self.platform,
+            client_factory=self.client,
+            probe=lambda c: self.health[c],
+            http_clients=self.http_clients,
+            connect=lambda secret, timeout=10: self.postgres.connect(secret),
         )
         return LambdaAdapter(
             app, detach=self.detached.append if self._detach else None, detached=DETACHED

@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ai_dlc.application.agent_harness.models import ContractModel
 from ai_dlc.application.capability_agents.settings import InitiativeCapabilitySettings
@@ -31,6 +32,13 @@ from ai_dlc.application.resource_bindings import (
     ServiceNowBinding,
 )
 from ai_dlc.application.resource_bindings.models import KnowledgeIsolation, MetadataFilter
+from ai_dlc.application.tool_policy import (
+    GitOperation,
+    JiraOperation,
+    ServiceNowOperation,
+    ToolPolicy,
+    ToolPolicyEffect,
+)
 from ai_dlc.domain.identity import AdminPermission, Capability, Role, ToolPermission
 from ai_dlc.domain.initiative import InitiativeProfile
 from ai_dlc.domain.initiative.enums import GitProvider
@@ -74,6 +82,28 @@ class SeedBinding(ContractModel):
         return KnowledgeBinding(**details)
 
 
+class SeedToolPolicy(ContractModel):
+    """One tool-policy rule. Without a rule an enterprise operation is neither offered nor run."""
+
+    initiative_id: str
+    tool: Literal["jira", "servicenow", "git"]
+    # The operation's value within that tool, for example "read_issue" or "create_pr".
+    operation: str
+    effect: ToolPolicyEffect
+    target_id: str | None = None
+    branch_pattern: str | None = None
+
+    def typed(self) -> ToolPolicy:
+        kinds = {"jira": JiraOperation, "servicenow": ServiceNowOperation, "git": GitOperation}
+        return ToolPolicy(
+            self.initiative_id,
+            kinds[self.tool](self.operation),
+            self.effect,
+            self.target_id,
+            self.branch_pattern,
+        )
+
+
 class DeploymentSeed(ContractModel):
     initiatives: tuple[InitiativeProfile, ...] = Field(min_length=1)
     memberships: tuple[SeedMembership, ...] = ()
@@ -81,6 +111,13 @@ class DeploymentSeed(ContractModel):
     resource_bindings: tuple[SeedBinding, ...] = ()
     model_deployments: tuple[ModelDeploymentSpec, ...] = ()
     capability_settings: tuple[InitiativeCapabilitySettings, ...] = ()
+    tool_policies: tuple[SeedToolPolicy, ...] = ()
+
+    @model_validator(mode="after")
+    def policies_parse(self) -> DeploymentSeed:
+        for item in self.tool_policies:
+            item.typed()
+        return self
 
 
 def parse_seed(text: str, *, base: Path | None = None) -> DeploymentSeed:

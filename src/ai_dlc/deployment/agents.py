@@ -84,7 +84,7 @@ from .seed import load_seed
 
 
 class GatewayNotConnected:
-    """The AgentCore Gateway transport before its target functions and connectors exist."""
+    """The transport of a deployment with no AgentCore Gateway configured: it fails closed."""
 
     def invoke(self, tool_name, arguments, *, context, message_id):
         raise RuntimeError("enterprise gateway is not connected in this deployment")
@@ -111,6 +111,8 @@ def build_agent_dependencies(
     vector_search=None,
     workspace_root: Path | None = None,
     connect=None,
+    gateway_transport=None,
+    gateway_sign=None,
 ) -> CapabilityHostDependencies:
     config, clients = platform.config, platform.clients
     profiles = RoleProfiles.defaults()
@@ -188,16 +190,33 @@ def build_agent_dependencies(
         )
 
     discovery = GatewayDiscovery(GatewayCatalog.from_handlers(), platform.tool_policies)
-    gateway = GatewayRuntimeAccess(
-        discovery,
-        GatewayNotConnected(),
-        TrustedInvocationRegistry(
-            InMemoryInvocationRecordStore(),
-            platform.contexts,
-            gateway_id="not-connected",
-            target_ids={"Jira": "none", "ServiceNow": "none", "RemoteGit": "none"},
-        ),
-    )
+    if config.gateway_connected and (gateway_transport is not None or gateway_sign is not None):
+        # Enterprise tools leave the runtime only as MCP calls to the Gateway. The runtime
+        # holds no provider credential and reaches no provider: the target functions do.
+        from ai_dlc.adapters.connections.client import provider_http_client
+        from ai_dlc.adapters.gateway.transport import AgentCoreGatewayTransport
+
+        from .gateway_target import invocation_registry
+
+        gateway = GatewayRuntimeAccess(
+            discovery,
+            gateway_transport
+            or AgentCoreGatewayTransport(
+                config.gateway_url, sign=gateway_sign, client_factory=provider_http_client
+            ),
+            invocation_registry(platform),
+        )
+    else:
+        gateway = GatewayRuntimeAccess(
+            discovery,
+            GatewayNotConnected(),
+            TrustedInvocationRegistry(
+                InMemoryInvocationRecordStore(),
+                platform.contexts,
+                gateway_id="not-connected",
+                target_ids={"Jira": "none", "ServiceNow": "none", "RemoteGit": "none"},
+            ),
+        )
 
     root = workspace_root or Path(tempfile.mkdtemp(prefix="aidlc-workspaces-"))
     git = shutil.which("git")
@@ -320,4 +339,15 @@ def dependencies(environ: Mapping[str, str] | None = None) -> CapabilityHostDepe
         ),
     )
     seed = load_seed(config.seed_uri, s3_client=clients.s3)
-    return build_agent_dependencies(build_platform(config, seed, clients))
+    sign = None
+    if config.gateway_connected:
+        import botocore.session
+
+        from ai_dlc.adapters.gateway.transport import sigv4_signer
+
+        sign = sigv4_signer(botocore.session.get_session(), config.region)
+    return build_agent_dependencies(
+        # Agent runtimes read configuration; only the control plane bootstraps it.
+        build_platform(config, seed, clients, bootstrap=False),
+        gateway_sign=sign,
+    )

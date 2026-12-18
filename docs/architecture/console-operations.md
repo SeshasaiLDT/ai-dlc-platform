@@ -26,6 +26,10 @@ reject unknown fields.
 | 82 | `membership.list` | `initiative_id` | `{items[{principal_id, roles, enabled, etag}]}` | `initiative.membership.manage` | `authorization_failed` |
 | 82 | `membership.set` | `initiative_id`, `principal_id`, `roles`, `enabled`, `expected_etag?` | the member, with `audit_recorded` | `initiative.membership.manage` | `authorization_failed`, `invalid_role`, `cannot_modify_self`, `stale_membership`, `audit_unavailable`, `membership_storage_failed` |
 
+Connection, model-configuration, onboarding and platform-audit operations
+(`platform.access`, `connection.*`, `model.*`, `initiative.onboard`, `audit.platform`) are
+described in [connections](connections.md#operations).
+
 ## Behaviour that matters
 
 * **Directory and access.** `initiative.list` never reveals an initiative the caller is not an
@@ -84,11 +88,11 @@ events are **not atomic**. Events of one request share a correlation ID.
 * A request rejected before the write (authorization, validation, a version already stale when
   read) records none of these events.
 
-## Durable membership storage (separate prerequisite)
+## Durable membership storage
 
-Only `InMemoryMembershipRepository` exists: it enforces the contract within one process and loses
-memberships and versions on restart. A deployment must supply a durable
-`MembershipAdminRepository` that:
+`DynamoDbMembershipRepository` and `DynamoDbInitiativeRepository` are used when a deployment
+sets `AIDLC_DEPLOY_CONFIGURATION_STORE=dynamodb`; with the default `seed`, administration stays
+unwired. A durable `MembershipAdminRepository`:
 
 * compares and writes in one atomic step (for DynamoDB, a condition expression), never a read
   followed by a write;
@@ -98,8 +102,8 @@ memberships and versions on restart. A deployment must supply a durable
 * persists a version that increases on every successful write and is never reused, including
   after a record is removed.
 
-The initiative registry likewise has only an in-memory repository; a durable
-`InitiativeRevisionRepository` must keep `append_revision` conditional on `expected_current`.
+A durable `InitiativeRevisionRepository` keeps `append_revision` conditional on
+`expected_current`.
 
 ## What a deployment must supply
 

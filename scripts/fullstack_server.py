@@ -21,6 +21,8 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 import uvicorn  # noqa: E402
 from support.fullstack import INITIATIVE, FullStack  # noqa: E402
 
+from ai_dlc.application.connections.models import ERROR_CODES  # noqa: E402
+
 
 class Controlled:
     """The platform host, plus scenario controls on a separate path prefix."""
@@ -52,6 +54,20 @@ class Controlled:
         elif action == "seed-approval":
             approval_id = stack.seed_approval(request["workspace_id"], request["task_id"])
             reply = {"approval_id": approval_id, "initiative_id": INITIATIVE}
+        elif action == "secret":
+            # Stands in for creating or rotating a secret in AWS Secrets Manager.
+            stack.connections.secret_store.rotate(request["name"], request["document"])
+            reply = {}
+        elif action == "provider":
+            probe = stack.connections.probes.get(request["provider_id"])
+            if probe is None or request.get("failure") not in (None, *ERROR_CODES):
+                await self._send(send, 400, {"error": "invalid_control"})
+                return
+            probe.failure = request.get("failure")
+            reply = {}
+        elif action == "reset-connections":
+            stack.reset_connections()
+            reply = {}
         elif action == "model-calls":
             reply = {"calls": stack.models.calls}
         else:

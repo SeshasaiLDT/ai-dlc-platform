@@ -36,6 +36,8 @@ jobs:
           pytest -q tests/test_deployment_composition.py tests/test_deployment_infrastructure.py
           tests/test_oidc_authentication.py tests/test_pgvector_adapter.py
           tests/test_bedrock_provider.py tests/test_fullstack_world.py
+          tests/test_deployment_connections.py tests/test_configuration_dynamodb.py
+          tests/test_console_connections.py tests/test_console_models.py
           tests/test_knowledge_ingestion.py tests/test_ingestion_store.py
           tests/test_cohere_query_embedder.py tests/test_hybrid_retrieval.py
 

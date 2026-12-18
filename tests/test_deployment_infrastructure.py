@@ -90,8 +90,19 @@ def test_only_agents_can_read_connection_secrets_and_only_under_their_environmen
     assert "secretsmanager:GetSecretValue" in TERRAFORM["agents.tf"]
     assert ":secret:${local.secret_path}/${type}/*" in TERRAFORM["agents.tf"]
     for name, text in TERRAFORM.items():
-        if name not in ("agents.tf", "ingestion.tf"):
+        if name not in ("agents.tf", "ingestion.tf", "control_plane.tf"):
             assert "secretsmanager:Get" not in text, name
+    # The control plane reads connection secrets only to validate connections an administrator
+    # manages, so only when configuration is administered there (configuration_store =
+    # "dynamodb"), and only under this environment's connection path. By default it cannot.
+    control = TERRAFORM["control_plane.tf"]
+    assert control.count("secretsmanager:Get") == 1
+    grant = control[: control.index("secretsmanager:GetSecretValue")]
+    assert grant.rstrip().endswith('sid       = "ConnectionSecrets"\n      actions   = ["')
+    assert "for_each = local.durable_config ? [1] : []" in grant[-260:]
+    assert ":secret:${local.secret_path}/*" in control
+    assert 'durable_config    = var.configuration_store == "dynamodb"' in control
+    assert re.search(r'variable "configuration_store" \{.*?default\s+= "seed"', ALL, re.S)
     # The ingestion function reads exactly one secret, and it is not a connection secret.
     ingestion = TERRAFORM["ingestion.tf"]
     assert ingestion.count("secretsmanager:GetSecretValue") == 1

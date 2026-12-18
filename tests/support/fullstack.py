@@ -25,7 +25,10 @@ from a2a.client import ClientCallContext, ClientConfig, ClientFactory
 from ai_dlc.adapters.agent_registry.in_memory import InMemoryAgentRegistryRepository
 from ai_dlc.adapters.approval import InMemoryApprovalRepository, InMemoryHumanIdentityVerifier
 from ai_dlc.adapters.audit.dynamodb import DynamoDbAuditStore
-from ai_dlc.adapters.authorization import InMemoryAuthorizationAuditSink
+from ai_dlc.adapters.authorization import (
+    InMemoryAuthorizationAuditSink,
+    InMemoryPlatformAdminRepository,
+)
 from ai_dlc.adapters.orchestrator.host import Dependencies, RuntimeApp
 from ai_dlc.adapters.tool_policy import InMemoryToolPolicyAuditSink, InMemoryToolPolicyRepository
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
@@ -72,6 +75,7 @@ from ai_dlc.domain.identity import (
 from ai_dlc.domain.initiative import InitiativeProfile
 from support.capability_host import DEPLOYMENTS, INITIATIVE, HostWorld
 from support.capability_runtime import chunk, final_step, tool_step
+from support.connections import ConnectionParts
 from support.operational_backend import BUCKET, TABLE, DynamoBackend
 
 OTHER_INITIATIVE = "field-operations"
@@ -82,9 +86,14 @@ USERS = {
     "dana": ("Dana Developer", {INITIATIVE: Role.DEVELOPER}),
     "casey": ("Casey Reviewer", {INITIATIVE: Role.REVIEWER}),
     "ada": ("Ada Admin", {INITIATIVE: Role.INITIATIVE_ADMIN, OTHER_INITIATIVE: Role.VIEWER}),
+    # A platform administrator (see PLATFORM_ADMINS) who also administers one initiative.
+    "pat": ("Pat Platform", {INITIATIVE: Role.INITIATIVE_ADMIN}),
     "vic": ("Vic Viewer", {INITIATIVE: Role.VIEWER}),
     "finn": ("Finn Fieldworker", {OTHER_INITIATIVE: Role.DEVELOPER}),
 }
+
+
+PLATFORM_ADMINS = frozenset({"pat"})
 
 
 def token_for(subject: str) -> str:
@@ -309,12 +318,20 @@ class FullStack:
                         }
                     ),
                 ),
+                RoleGrant(
+                    Role.PLATFORM_ADMIN,
+                    admin_permissions=frozenset({AdminPermission.PLATFORM_MANAGE}),
+                ),
             )
         )
         enterprise.resolver._roles = self.roles
         self.contexts = enterprise.resolver
         self.authorization = AuthorizationService(
-            self.memberships, self.roles, InMemoryAuthorizationAuditSink()
+            self.memberships,
+            self.roles,
+            InMemoryAuthorizationAuditSink(),
+            # The explicit bootstrap, as trusted deployment configuration would name it.
+            platform_admins=InMemoryPlatformAdminRepository(PLATFORM_ADMINS),
         )
         world.runtime.store.rows.append(
             chunk(INITIATIVE, "architecture", "Confirmations call the email provider.")
@@ -392,6 +409,18 @@ class FullStack:
         )
         self.tasks = TaskExecutionService(self.workspaces, self.planning, self.recovery)
 
+        # Connections: the real administration service over the stack's own Resource Binding
+        # repository (the one the hosted agents resolve through) and model registry. Doubles:
+        # the secret store (for AWS Secrets Manager) and each provider's live check.
+        self.connections = ConnectionParts(
+            self.authorization,
+            self.audit,
+            environment="dev",
+            binding_repository=enterprise.binding_repository,
+            model_repository=world.gov.reg.repo,
+        )
+        self._initial_bindings = dict(enterprise.binding_repository._records)
+
         router = DeterministicRouter(self.authorization)
         classifier = ClassifierFallback(router, self.classifier_model)
         services = build_console_services(
@@ -406,6 +435,10 @@ class FullStack:
             approval_repository=self.approval_repository,
             workspaces=self.workspaces,
             audit=self.audit,
+            audit_store=self.audit_store,
+            # The environment the stack's Resource Bindings are registered in.
+            environment="dev",
+            **self.connections.console_arguments(),
         )
         self.app = RuntimeApp(
             Dependencies(
@@ -420,6 +453,9 @@ class FullStack:
                 routing=services.routing,
                 approval_review=services.approval_review,
                 administration=services.administration,
+                connections=services.connections,
+                models=services.models,
+                platform_audit=services.platform_audit,
             )
         )
         self.principals = {s: Principal(s, PROVIDER) for s in USERS}
@@ -447,6 +483,19 @@ class FullStack:
         return AuditQueryService(self.workspaces, self.audit_store)
 
     # -- test control (not part of the platform; used to arrange scenarios) ------------------
+
+    def reset_connections(self) -> None:
+        """No connections, the initial assignments and secrets, every provider healthy."""
+        parts = self.connections
+        parts.connections._records.clear()
+        parts.secret_store._versions.clear()
+        records = parts.binding_repository._records
+        records.clear()
+        records.update(self._initial_bindings)
+        for probe in parts.probes.values():
+            probe.failure, probe.raises = None, None
+            probe.rejected_versions.clear()
+        parts.inventory.fail = False
 
     def reset_models(self) -> None:
         self.models.queues.clear()

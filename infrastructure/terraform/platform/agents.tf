@@ -276,6 +276,7 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
     AIDLC_DEPLOY_IDENTITY_PROVIDER    = local.identity_provider
     AIDLC_DEPLOY_SEED_URI             = local.seed_uri
     AIDLC_DEPLOY_SECRET_PREFIX        = var.secret_prefix
+    AIDLC_DEPLOY_CONFIGURATION_STORE  = var.configuration_store
     AIDLC_DEPLOY_EMBEDDING_MODEL_ID   = var.embedding_model_id
     AIDLC_DEPLOY_EMBEDDING_DIMENSIONS = tostring(var.embedding_dimensions)
     AIDLC_DEPLOY_EMBEDDING_PROFILE    = var.embedding_profile
