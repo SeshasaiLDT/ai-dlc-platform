@@ -179,3 +179,56 @@ Rollback does not undo data written by the newer build. Operational records are 
 - Sign-out against Cognito may not redirect back: Cognito's logout endpoint is not standard OIDC end-session.
 - AgentCore VPC mode supports specific availability zones per region; a subnet in an unsupported zone fails the runtime create. Adjust `availability_zone_count` or the zone list.
 - Cold starts: the first request after idle may exceed API Gateway's 30-second limit while an agent container starts. The console retries reads; a first `task.resume` is unaffected because it is detached.
+
+## Automatic dev code releases
+
+Dev and staging use different GitHub environments and AWS roles. Dev releases run on
+pushes to `develop` (and can be dispatched from `develop` again). They wait for the
+successful `gate` and `test` checks for the exact merge commit. Older queued commits
+are refused and the concurrency group serializes releases. Staging remains an
+operator-triggered workflow.
+
+The dev deployment workflow uses the existing image, plan, apply and smoke commands.
+ECR's immutable commit tags permit reuse on a retry. Its AWS role refreshes the
+existing foundation and only updates existing Lambda functions, AgentCore runtimes
+and the seed. The Terraform plan is rejected if it creates, removes, replaces or
+changes foundation resources. This keeps infrastructure provisioning and database
+schema/credential rotation in the reviewed operator flow. In particular, enabling
+new connections, networking, Gateway targets or IAM policies requires the operator
+apply once before automatic application releases can succeed. The role cannot change
+its own permissions. The plan itself is never saved to a public Actions artifact.
+
+Before applying, configure the GitHub `dev` environment in each repository with a
+custom deployment branch policy permitting only `develop`. Bootstrap the roles as
+an AWS operator using `infrastructure/terraform/dev-cd` with the existing dev state
+bucket and a **separate** state key `ai-dlc-platform/dev-cd/terraform.tfstate`. Set
+`account_id`, `region`, `state_bucket` and `github_owner` in the bootstrap stack;
+set `create_oidc_provider=false` if the GitHub Actions OIDC provider already exists.
+This uses OIDC temporary credentials, with the audience and repository/environment
+subject checked in the IAM trust. Restrict modifications to the develop branch to
+trusted contributors. Keep the bootstrap stack outside the application workflow.
+
+Configure these environment variables on the platform repo's `dev` environment:
+`AWS_ACCOUNT_ID`, `AWS_REGION`, `TF_STATE_BUCKET`, `AWS_DEPLOY_ROLE_ARN` (platform
+role). Set environment secrets `DEV_TFVARS` and `DEV_SEED` to the approved current
+`dev.tfvars` and `dev.yaml` content, retaining the existing relative initiative file
+paths. Update those secrets when the reviewed environment configuration changes.
+Turn on the repository variable `DEV_DEPLOY_ENABLED=true` when ready. The workflow
+is inert until that variable is set. After enabling it, rerun the latest develop push workflow (or dispatch it once
+the workflow is present on the default branch).
+
+A successful platform release writes `deployments/dev.json` to the existing private
+configuration bucket, with its exact build SHA and status `ready`. The status is
+written as `deploying` immediately before applying, and becomes ready only after
+smoke checks succeed. A failed apply or smoke check leaves the marker non-ready.
+Do not mark it ready by hand. Rerun the current release after correcting the issue.
+The UI publisher uses the marker to wait until its platform revision pin is an
+ancestor of a successfully deployed platform commit on `develop`.
+
+The UI's separate OIDC role may read only that marker, upload the console assets
+and invalidate its exact distribution. Configure `AWS_ACCOUNT_ID`, `AWS_REGION`,
+`AWS_DEPLOY_ROLE_ARN`, `PLATFORM_MARKER_URI`, `CONSOLE_URL`, `CONSOLE_BUCKET`,
+`DISTRIBUTION_ID`, `OIDC_AUTHORITY` and `OIDC_CLIENT_ID` in the UI `dev` environment
+from the bootstrap/platform outputs. Enable its `DEV_DEPLOY_ENABLED` repo variable
+once configured. It runs after its own successful CI and a compatible ready
+platform marker, then verifies the public `build.json` after CloudFront invalidation.

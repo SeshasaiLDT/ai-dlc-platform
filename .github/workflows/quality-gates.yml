@@ -176,11 +176,15 @@ jobs:
           terraform_version: 1.17.3
           terraform_wrapper: false
       - name: Terraform format
-        run: terraform -chdir=infrastructure/terraform/platform fmt -check -diff
+        run: |
+          terraform -chdir=infrastructure/terraform/platform fmt -check -diff
+          terraform -chdir=infrastructure/terraform/dev-cd fmt -check -diff
       - name: Terraform validate (no backend, no credentials)
         run: |
           terraform -chdir=infrastructure/terraform/platform init -backend=false -input=false -lockfile=readonly
           terraform -chdir=infrastructure/terraform/platform validate
+          terraform -chdir=infrastructure/terraform/dev-cd init -backend=false -input=false -lockfile=readonly
+          terraform -chdir=infrastructure/terraform/dev-cd validate
       - name: Generated CloudFormation templates match their sources
         run: |
           for stack in agentcore dynamodb observability; do
@@ -190,8 +194,8 @@ jobs:
       - name: Example seed and deploy script
         run: |
           python -m ai_dlc.deployment.seed configs/deployments/staging.example.yaml > /dev/null
-          bash -n scripts/deploy/platform.sh
-          shellcheck -S warning scripts/deploy/platform.sh
+          for script in scripts/deploy/*.sh; do bash -n "$script"; done
+          shellcheck -S warning scripts/deploy/*.sh
 
   images:
     name: Container images build and start
