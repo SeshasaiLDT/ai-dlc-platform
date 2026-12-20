@@ -202,7 +202,11 @@ Before applying, configure the GitHub `dev` environment in each repository with 
 custom deployment branch policy permitting only `develop`. Bootstrap the roles as
 an AWS operator using `infrastructure/terraform/dev-cd` with the existing dev state
 bucket and a **separate** state key `ai-dlc-platform/dev-cd/terraform.tfstate`. Set
-`account_id`, `region`, `state_bucket` and `github_owner` in the bootstrap stack;
+`account_id`, `region`, `state_bucket`, `github_owner`, `github_owner_id` and
+`github_repository_ids` (map with platform and ui keys) in the bootstrap stack.
+Get the immutable IDs and subject prefix with `gh api repos/<owner>/<repo>` and
+`gh api repos/<owner>/<repo>/actions/oidc/customization/sub`; the dev deployment
+roles require the verified immutable repository subjects.
 set `create_oidc_provider=false` if the GitHub Actions OIDC provider already exists.
 This uses OIDC temporary credentials, with the audience and repository/environment
 subject checked in the IAM trust. Restrict modifications to the develop branch to

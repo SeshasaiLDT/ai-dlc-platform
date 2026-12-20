@@ -15,6 +15,20 @@ variable "account_id" { type = string }
 variable "region" { type = string }
 variable "state_bucket" { type = string }
 variable "github_owner" { type = string }
+variable "github_owner_id" {
+  type = string
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_owner_id))
+    error_message = "Use the immutable numeric GitHub owner ID."
+  }
+}
+variable "github_repository_ids" {
+  type = map(string)
+  validation {
+    condition     = toset(keys(var.github_repository_ids)) == toset(["platform", "ui"]) && alltrue([for id in values(var.github_repository_ids) : can(regex("^[0-9]+$", id))])
+    error_message = "Provide the immutable numeric platform and UI repository IDs."
+  }
+}
 variable "create_oidc_provider" {
   type    = bool
   default = true
@@ -81,7 +95,7 @@ resource "aws_iam_role" "deploy" {
       Action    = "sts:AssumeRoleWithWebIdentity"
       Condition = { StringEquals = {
         "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-        "token.actions.githubusercontent.com:sub" = "repo:${var.github_owner}/${each.value}:environment:dev"
+        "token.actions.githubusercontent.com:sub" = "repo:${var.github_owner}@${var.github_owner_id}/${each.value}@${var.github_repository_ids[each.key]}:environment:dev"
       } }
     }]
   })
