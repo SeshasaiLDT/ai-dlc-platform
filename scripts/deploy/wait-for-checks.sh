@@ -20,6 +20,7 @@ for attempt in $(seq 1 90); do
     esac
   done
   if [ "$ready" = 1 ]; then exit 0; fi
+  echo "Waiting for required checks ($attempt/90)"
   sleep 20
 done
 echo 'Timed out waiting for required checks.' >&2
