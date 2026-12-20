@@ -122,13 +122,23 @@ cmd_images() {
   registry="${control%%/*}"
   aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" >/dev/null
 
-  docker buildx build --platform linux/arm64 --provenance=false --build-arg "BUILD_ID=$sha" \
-    -f infrastructure/images/control-plane.Dockerfile -t "$control:$sha" --push .
-  docker buildx build --platform linux/arm64 --provenance=false --build-arg "BUILD_ID=$sha" \
-    -f infrastructure/images/agent.Dockerfile -t "$agent:$sha" --push .
-  if [ -n "$ingestion" ]; then
+  # Immutable commit tags let a failed/retried release reuse images already published.
+  build_image() {
+    local repository="$1" dockerfile="$2" result
+    if result="$(aws ecr describe-images --repository-name "${repository#*/}" \
+      --image-ids "imageTag=$sha" --query 'imageDetails[0].imageDigest' --output text 2>&1)"; then
+      [[ "$result" =~ ^sha256:[0-9a-f]{64}$ ]] || die "invalid image digest for $sha"
+      echo "Reusing immutable image for $sha in ${repository#*/}"
+      return
+    fi
+    [[ "$result" == *ImageNotFoundException* ]] || die "could not check existing image"
     docker buildx build --platform linux/arm64 --provenance=false --build-arg "BUILD_ID=$sha" \
-      -f infrastructure/images/ingestion.Dockerfile -t "$ingestion:$sha" --push .
+      -f "$dockerfile" -t "$repository:$sha" --push .
+  }
+  build_image "$control" infrastructure/images/control-plane.Dockerfile
+  build_image "$agent" infrastructure/images/agent.Dockerfile
+  if [ -n "$ingestion" ]; then
+    build_image "$ingestion" infrastructure/images/ingestion.Dockerfile
   fi
 
   digest() { aws ecr describe-images --repository-name "${1#*/}" --image-ids "imageTag=$sha" \
@@ -281,7 +291,21 @@ cmd_smoke() {
   }
   check "console is served" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$url/")"
   check "client-side route falls back to the console" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$url/signin")"
-  check "platform health through the same origin" '{"status": "Healthy"}' "$(curl -s "$url/ping")"
+  # API Gateway may answer its own reserved /ping with Healthy Connection. Check the
+  # edge separately and invoke the actual deployed Lambda's /ping to verify the app.
+  check "platform health through the same origin" 200 "$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "$url/ping")"
+  local health_file function health_status
+  health_file="$(mktemp)"
+  function="$(tf output -raw control_plane_function)"
+  if aws lambda invoke --function-name "$function" --cli-binary-format raw-in-base64-out \
+    --payload '{"version":"2.0","rawPath":"/ping","requestContext":{"http":{"method":"GET","path":"/ping"}},"headers":{}}' \
+    "$health_file" >/dev/null; then
+    health_status="$(python3 -c 'import json, sys; r=json.load(open(sys.argv[1])); print("Healthy" if r.get("statusCode") == 200 and json.loads(r.get("body", "{}")) == {"status": "Healthy"} else "failed")' "$health_file")"
+    check "control plane Lambda is healthy" Healthy "$health_status"
+  else
+    check "control plane Lambda is healthy" Healthy failed
+  fi
+  rm -f "$health_file"
   check "an unauthenticated API call is refused" 401 "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
     -H 'content-type: application/json' -d '{"operation":"initiative.list","request":{}}' "$url/invocations")"
   check "a forged token is refused" 401 "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
