@@ -76,12 +76,6 @@ data "aws_iam_policy_document" "control_plane" {
   }
 
   statement {
-    sid       = "AgentHealth"
-    actions   = ["bedrock-agentcore:GetAgentRuntime"]
-    resources = [for runtime in aws_bedrockagentcore_agent_runtime.agent : runtime.agent_runtime_arn]
-  }
-
-  statement {
     sid       = "DetachedDrive"
     actions   = ["lambda:InvokeFunction"]
     resources = [local.function_arn]
@@ -115,10 +109,21 @@ data "aws_iam_policy_document" "control_plane" {
 }
 
 resource "aws_iam_role_policy" "control_plane" {
-  count  = local.control_plane_enabled ? 1 : 0
-  name   = "control-plane"
-  role   = aws_iam_role.control_plane.id
-  policy = data.aws_iam_policy_document.control_plane.json
+  count = local.control_plane_enabled ? 1 : 0
+  name  = "control-plane"
+  role  = aws_iam_role.control_plane.id
+  # The runtime ARN is known during an in-place image update. Referencing the runtime
+  # inside the policy data source would nevertheless defer that entire data source to apply,
+  # proposing an IAM rewrite on every ordinary image release. Compose this one statement
+  # directly so Terraform can compare the exact same ARN-scoped permissions at plan time.
+  policy = jsonencode(merge(jsondecode(data.aws_iam_policy_document.control_plane.json), {
+    Statement = concat(jsondecode(data.aws_iam_policy_document.control_plane.json).Statement, [{
+      Sid      = "AgentHealth"
+      Effect   = "Allow"
+      Action   = "bedrock-agentcore:GetAgentRuntime"
+      Resource = sort([for runtime in aws_bedrockagentcore_agent_runtime.agent : runtime.agent_runtime_arn])
+    }])
+  }))
 }
 
 resource "aws_lambda_function" "control_plane" {

@@ -45,3 +45,14 @@ def test_automatic_deployment_accepts_only_code_release_updates(resource_type, a
         check=False,
     )
     assert (result.returncode == 0) is allowed
+
+
+def test_agent_health_policy_keeps_exact_arns_without_deferring_the_policy_data_source():
+    source = (ROOT / "infrastructure/terraform/platform/control_plane.tf").read_text()
+    document, role_policy = source.split('resource "aws_iam_role_policy" "control_plane"', 1)
+    # Terraform defers data sources when a referenced resource changes, even if its ARN is
+    # known. Keep the health statement in the directly evaluated role policy expression.
+    assert 'sid       = "AgentHealth"' not in document
+    assert 'Sid      = "AgentHealth"' in role_policy
+    assert 'Action   = "bedrock-agentcore:GetAgentRuntime"' in role_policy
+    assert "runtime.agent_runtime_arn" in role_policy
