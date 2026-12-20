@@ -13,6 +13,8 @@ scripts/deploy/platform.sh images
 plan_log="$(mktemp)"
 trap 'rm -f "$plan_log"' EXIT
 if ! scripts/deploy/platform.sh plan "$BUILD" > "$plan_log" 2>&1; then
+  # Safe diagnostics: action names only, never resource identifiers or the plan text.
+  grep -Eo 'not authorized to perform: [[:alnum:]_-]+:[[:alnum:]_*-]+' "$plan_log" | sort -u >&2 || true
   echo 'Terraform plan failed. Reproduce with the dev configuration and inspect locally.' >&2
   exit 1
 fi
