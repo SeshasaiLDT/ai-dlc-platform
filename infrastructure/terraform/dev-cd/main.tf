@@ -15,6 +15,20 @@ variable "account_id" { type = string }
 variable "region" { type = string }
 variable "state_bucket" { type = string }
 variable "github_owner" { type = string }
+variable "github_owner_id" {
+  type = string
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_owner_id))
+    error_message = "Use the immutable numeric GitHub owner ID."
+  }
+}
+variable "github_repository_ids" {
+  type = map(string)
+  validation {
+    condition     = toset(keys(var.github_repository_ids)) == toset(["platform", "ui"]) && alltrue([for id in values(var.github_repository_ids) : can(regex("^[0-9]+$", id))])
+    error_message = "Provide the immutable numeric platform and UI repository IDs."
+  }
+}
 variable "create_oidc_provider" {
   type    = bool
   default = true
@@ -81,7 +95,7 @@ resource "aws_iam_role" "deploy" {
       Action    = "sts:AssumeRoleWithWebIdentity"
       Condition = { StringEquals = {
         "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-        "token.actions.githubusercontent.com:sub" = "repo:${var.github_owner}/${each.value}:environment:dev"
+        "token.actions.githubusercontent.com:sub" = "repo:${var.github_owner}@${var.github_owner_id}/${each.value}@${var.github_repository_ids[each.key]}:environment:dev"
       } }
     }]
   })
@@ -100,18 +114,18 @@ resource "aws_iam_role_policy" "platform" {
       { Effect = "Allow", Action = ["s3:GetBucketLocation"], Resource = "${local.arn}:s3:::${var.state_bucket}" },
       { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = [local.state, "${local.state}.tflock"] },
       { Effect = "Allow", Action = ["s3:DeleteObject"], Resource = "${local.state}.tflock" },
-      { Effect = "Allow", Action = ["s3:GetBucket*", "s3:GetEncryptionConfiguration", "s3:GetLifecycleConfiguration", "s3:GetReplicationConfiguration", "s3:ListBucket"], Resource = "${local.arn}:s3:::aidlc-dev-*" },
+      { Effect = "Allow", Action = ["s3:GetBucket*", "s3:GetAccelerateConfiguration", "s3:GetEncryptionConfiguration", "s3:GetLifecycleConfiguration", "s3:GetReplicationConfiguration", "s3:ListBucket", "s3:ListTagsForResource"], Resource = "${local.arn}:s3:::aidlc-dev-*" },
       { Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectTagging", "s3:PutObject", "s3:PutObjectTagging"], Resource = ["${local.arn}:s3:::${local.config}/seed/dev.json", "${local.arn}:s3:::${local.config}/builds/*", local.marker] },
       { Effect = "Allow", Action = ["kms:Decrypt", "kms:GenerateDataKey"], Resource = local.key, Condition = { StringEquals = { "kms:ViaService" = "s3.${local.region}.amazonaws.com" } } },
       { Effect = "Allow", Action = ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListResourceTags"], Resource = local.key },
-      { Effect = "Allow", Action = ["ecr:GetAuthorizationToken", "ecr:DescribeRepositories", "kms:ListAliases", "ec2:Describe*", "cloudfront:Get*", "cloudfront:List*", "cloudfront:DescribeFunction", "cloudtrail:DescribeTrails", "cloudtrail:GetTrail*", "cloudtrail:GetEventSelectors", "cloudtrail:ListTags", "rds:Describe*", "rds:ListTagsForResource", "logs:Describe*", "logs:ListTagsForResource", "logs:ListTagsLogGroup", "cloudwatch:DescribeAlarms", "cloudwatch:ListTagsForResource", "cognito-idp:DescribeUserPool*", "cognito-idp:ListTagsForResource", "bedrock-agentcore:ListAgentRuntimes", "bedrock-agentcore:ListAgentRuntimeEndpoints", "ssm:DescribeParameters"], Resource = "*" },
+      { Effect = "Allow", Action = ["ecr:GetAuthorizationToken", "ecr:DescribeRepositories", "kms:ListAliases", "ec2:Describe*", "cloudfront:Get*", "cloudfront:List*", "cloudfront:DescribeFunction", "cloudtrail:DescribeTrails", "cloudtrail:GetTrail*", "cloudtrail:GetEventSelectors", "cloudtrail:ListTags", "rds:Describe*", "rds:ListTagsForResource", "logs:Describe*", "logs:ListTagsForResource", "logs:ListTagsLogGroup", "cloudwatch:DescribeAlarms", "cloudwatch:ListTagsForResource", "cognito-idp:DescribeUserPool*", "cognito-idp:GetUserPoolMfaConfig", "cognito-idp:ListTagsForResource", "bedrock-agentcore:ListAgentRuntimes", "bedrock-agentcore:ListAgentRuntimeEndpoints", "ssm:DescribeParameters"], Resource = "*" },
       { Effect = "Allow", Action = ["apigateway:GET"], Resource = "${local.arn}:apigateway:${local.region}::/apis/*" },
       { Effect = "Allow", Action = ["ecr:DescribeImages", "ecr:GetLifecyclePolicy", "ecr:GetRepositoryPolicy", "ecr:ListTagsForResource", "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage"], Resource = "${local.arn}:ecr:${local.region}:${local.account}:repository/aidlc-dev/*" },
       { Effect = "Allow", Action = ["lambda:GetFunction*", "lambda:GetPolicy", "lambda:GetProvisionedConcurrencyConfig", "lambda:List*", "lambda:UpdateFunctionCode", "lambda:UpdateFunctionConfiguration", "lambda:InvokeFunction"], Resource = local.lambda },
       { Effect = "Allow", Action = ["bedrock-agentcore:GetAgentRuntime", "bedrock-agentcore:ListTagsForResource", "bedrock-agentcore:UpdateAgentRuntime"], Resource = [local.runtime, "${local.runtime}/*"] },
       { Effect = "Allow", Action = ["iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies", "iam:ListRoleTags", "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole"], Resource = "${local.arn}:iam::${local.account}:role/aidlc-dev-*" },
       { Effect = "Allow", Action = ["iam:PassRole"], Resource = local.workload_role, Condition = { StringEquals = { "iam:PassedToService" = ["lambda.amazonaws.com", "bedrock-agentcore.amazonaws.com"] } } },
-      { Effect = "Allow", Action = ["secretsmanager:DescribeSecret", "secretsmanager:GetResourcePolicy", "secretsmanager:ListSecretVersionIds"], Resource = "${local.arn}:secretsmanager:${local.region}:${local.account}:secret:aidlc/dev/connections/*" },
+      { Effect = "Allow", Action = ["secretsmanager:DescribeSecret", "secretsmanager:GetResourcePolicy", "secretsmanager:ListSecretVersionIds"], Resource = ["${local.arn}:secretsmanager:${local.region}:${local.account}:secret:aidlc/dev/connections/*", "${local.arn}:secretsmanager:${local.region}:${local.account}:secret:aidlc/dev/ingestion/knowledge-writer/*"] },
       { Effect = "Allow", Action = ["cloudformation:DescribeStacks", "cloudformation:DescribeStackEvents", "cloudformation:GetTemplate", "cloudformation:GetStackPolicy", "cloudformation:DescribeStackResources", "cloudformation:ListStackResources"], Resource = "${local.arn}:cloudformation:${local.region}:${local.account}:stack/aidlc-dev-*/*" },
       { Effect = "Allow", Action = ["ssm:GetParameter", "ssm:ListTagsForResource"], Resource = "${local.arn}:ssm:${local.region}:${local.account}:parameter/aidlc/dev/*" },
       { Effect = "Allow", Action = ["sns:GetTopicAttributes", "sns:ListTagsForResource", "sns:GetSubscriptionAttributes"], Resource = "${local.arn}:sns:${local.region}:${local.account}:aidlc-dev-*" },
