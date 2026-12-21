@@ -301,3 +301,76 @@ def test_repeating_a_completed_onboarding_succeeds_without_writing_anything(worl
         "initiative_exists"
     )
     assert world.memberships.find_membership("mallory", "gamma") is None
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_platform_administrator_can_list_edit_and_delete_without_membership(durable):
+    from ai_dlc.application.console.access import ListInitiatives
+    from ai_dlc.application.console.admin import DeleteInitiative
+
+    world = ConsoleWorld(durable_configuration=durable)
+    admin = world.services.administration
+    assert {item.initiative_id for item in admin.platform_list(ListInitiatives(), ROOT).items} == {
+        ALPHA,
+        BETA,
+    }
+    assert code(admin.get, ref(), ROOT) == "authorization_failed"
+    document = admin.platform_get(ref(), ROOT).profile
+    document["initiative"]["name"] = "Renamed initiative"
+    change = ActivateConfiguration(initiative_id=ALPHA, profile=document, expected_revision=1)
+    assert admin.platform_validate(change, ROOT).valid
+    updated = admin.platform_activate(change, ROOT)
+    assert (updated.revision, updated.profile["initiative"]["name"]) == (2, "Renamed initiative")
+    delete = DeleteInitiative(initiative_id=ALPHA, expected_revision=2, confirmation=ALPHA)
+    assert (
+        code(admin.platform_delete, delete.model_copy(update={"expected_revision": 1}), ROOT)
+        == "stale_revision"
+    )
+    assert (
+        code(admin.platform_delete, delete.model_copy(update={"confirmation": BETA}), ROOT)
+        == "invalid_confirmation"
+    )
+    deleted = admin.platform_delete(delete, ROOT)
+    assert deleted.status == "disabled" and deleted.audit_recorded is True
+    assert admin.platform_delete(delete, ROOT).status == "disabled"
+    assert code(admin.platform_activate, change, ROOT) == "initiative_disabled"
+    assert (
+        code(world.services.access.get, AccessRequest(initiative_id=ALPHA), OWNER)
+        == "authorization_failed"
+    )
+    assert ALPHA not in {
+        item.initiative_id for item in world.services.access.list(ListInitiatives(), OWNER).items
+    }
+    assert world.initiatives.get_revision(ALPHA, 1).revision == 1
+    assert world.initiatives.get_revision(ALPHA, 2).revision == 2
+    assert {a for a, _ in world.audit_actions("initiative", ALPHA, None)} == {
+        "initiative.configuration_activation_requested",
+        "initiative.configuration_activated",
+        "initiative.deletion_requested",
+        "initiative.deleted",
+    }
+
+
+def test_platform_lifecycle_rejects_initiative_only_admins_and_reuses_no_deleted_id(world):
+    from ai_dlc.application.console.access import ListInitiatives
+    from ai_dlc.application.console.admin import DeleteInitiative
+
+    admin = world.services.administration
+    assert code(admin.platform_list, ListInitiatives(), ADMIN) == "authorization_failed"
+    assert code(admin.platform_get, ref(), ADMIN) == "authorization_failed"
+    change = ActivateConfiguration(initiative_id=ALPHA, profile=edited(world), expected_revision=1)
+    assert code(admin.platform_validate, change, ADMIN) == "authorization_failed"
+    assert code(admin.platform_activate, change, ADMIN) == "authorization_failed"
+    assert (
+        code(
+            admin.platform_delete,
+            DeleteInitiative(initiative_id=ALPHA, expected_revision=1, confirmation=ALPHA),
+            ADMIN,
+        )
+        == "authorization_failed"
+    )
+    assert admin.onboard(gamma(world), ROOT).created
+    admin.platform_delete(
+        DeleteInitiative(initiative_id="gamma", expected_revision=1, confirmation="gamma"), ROOT
+    )
+    assert code(admin.onboard, gamma(world), ROOT) == "initiative_exists"

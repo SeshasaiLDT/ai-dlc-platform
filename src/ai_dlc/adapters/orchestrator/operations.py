@@ -70,6 +70,23 @@ OPERATIONS: dict[str, tuple[str, type, str]] = {
     "approval.get": ("approval_review", console_approvals.ApprovalRef, "get"),
     "approval.approve": ("approval_review", console_approvals.DecideApproval, "approve"),
     "approval.reject": ("approval_review", console_approvals.DecideApproval, "reject"),
+    "initiative.admin.list": ("administration", console_access.ListInitiatives, "platform_list"),
+    "initiative.admin.get": ("administration", console_admin.InitiativeRef, "platform_get"),
+    "initiative.admin.validate": (
+        "administration",
+        console_admin.ProfileChange,
+        "platform_validate",
+    ),
+    "initiative.admin.activate": (
+        "administration",
+        console_admin.ActivateConfiguration,
+        "platform_activate",
+    ),
+    "initiative.admin.delete": (
+        "administration",
+        console_admin.DeleteInitiative,
+        "platform_delete",
+    ),
     "initiative.onboard": ("administration", console_admin.OnboardInitiative, "onboard"),
     "initiative.options": ("administration", console_admin.InitiativeRef, "options"),
     "initiative.get": ("administration", console_admin.InitiativeRef, "get"),

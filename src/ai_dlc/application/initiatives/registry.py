@@ -73,6 +73,7 @@ class InitiativeRegistry:
         profile: InitiativeProfile,
         *,
         expected_revision: int | None = None,
+        require_active: bool = False,
     ) -> RegisteredInitiative:
         """Append the next revision.
 
@@ -83,7 +84,9 @@ class InitiativeRegistry:
         if profile.initiative.id != initiative_id:
             raise InitiativeIdentityMismatchError(initiative_id, profile.initiative.id)
         current = self.get(initiative_id)
-        if expected_revision is not None and current.current_revision != expected_revision:
+        if (expected_revision is not None and current.current_revision != expected_revision) or (
+            require_active and current.status is not InitiativeStatus.ACTIVE
+        ):
             raise InitiativeRevisionConflictError(initiative_id)
         now = self._now()
         new_number = current.current_revision + 1
@@ -148,14 +151,23 @@ class InitiativeRegistry:
         )
         return rolled_back
 
-    def disable(self, initiative_id: str) -> RegisteredInitiative:
+    def disable(
+        self, initiative_id: str, *, expected_revision: int | None = None
+    ) -> RegisteredInitiative:
         """Disable once; subsequent calls return the same record without another event."""
         current = self.get(initiative_id)
+        if expected_revision is not None and current.current_revision != expected_revision:
+            raise InitiativeRevisionConflictError(initiative_id)
         if current.status == InitiativeStatus.DISABLED:
             return current
         disabled = replace(current, status=InitiativeStatus.DISABLED, updated_at=self._now())
         self._repository.replace_if_current(disabled, expected_current=current)
-        self._emit(RegistryEventType.INITIATIVE_DISABLED, disabled, before=current.status)
+        try:
+            self._emit(RegistryEventType.INITIATIVE_DISABLED, disabled, before=current.status)
+        except Exception as error:
+            if expected_revision is None:
+                raise
+            raise InitiativeEventDeliveryError(initiative_id, disabled) from error
         return disabled
 
     def _now(self) -> datetime:
