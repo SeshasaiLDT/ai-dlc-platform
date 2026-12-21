@@ -138,7 +138,7 @@ class AccessService:
             capabilities=tuple(sorted(c.value for c in resolved.capabilities)),
             tool_permissions=tuple(sorted(p.value for p in resolved.tool_permissions)),
             admin_permissions=tuple(sorted(p.value for p in admin)),
-            can_create_workspace=bool(resolved.capabilities),
+            can_create_workspace=resolved.can_create_workspace,
             can_decide_approvals=AdminPermission.INITIATIVE_APPROVAL_MANAGE in admin,
             can_manage_configuration=AdminPermission.INITIATIVE_POLICY_MANAGE in admin,
             can_manage_memberships=AdminPermission.INITIATIVE_MEMBERSHIP_MANAGE in admin,

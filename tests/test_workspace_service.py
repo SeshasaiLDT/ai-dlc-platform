@@ -21,6 +21,7 @@ from test_gateway import A, B
 
 from ai_dlc.adapters.orchestrator.host import Dependencies, RuntimeApp
 from ai_dlc.adapters.workspace.dynamodb import DynamoDbWorkspaceRepository
+from ai_dlc.application.console.access import AccessRequest, AccessService
 from ai_dlc.application.workspace.ports import WorkspaceError
 from ai_dlc.application.workspace.service import (
     AppendSessionEvent,
@@ -110,6 +111,24 @@ def test_workspace_lifecycle_create_list_open_update_archive():
         lambda: w.service.update(UpdateWorkspace(**ref(created), expected_revision=3), OWNER),
     ):
         assert code(call) == "workspace_archived"
+
+
+def test_team_administrator_can_create_shared_workspace_without_agent_capabilities():
+    w = World()
+    resolved = w.service.trusted(ADMIN, AID).resolution.authorization
+    assert not resolved.capabilities and resolved.can_create_workspace
+    access = AccessService(w.contexts, w.memberships, w.initiatives)
+    assert access.get(AccessRequest(initiative_id=AID), ADMIN).can_create_workspace
+    assert not access.get(AccessRequest(initiative_id=AID), VIEWER).can_create_workspace
+    workspace = w.create(principal=ADMIN, visibility="initiative")
+    assert workspace.owner_id == ADMIN.subject_id
+    assert w.service.open(WorkspaceRef(**ref(workspace)), PEER).workspace == workspace
+    assert (
+        code(lambda: w.service.create_task(CreateTask(**ref(workspace), title="t"), ADMIN))
+        == "authorization_failed"
+    )
+    assert code(lambda: w.create(principal=ADMIN, initiative=BID)) == "authorization_failed"
+    assert code(lambda: w.create(principal=VIEWER)) == "authorization_failed"
 
 
 def test_fresh_adapter_and_service_instances_read_the_same_state():
