@@ -46,6 +46,7 @@ from ai_dlc.application.initiatives.errors import (
     InitiativeNotFoundError,
     InitiativeRevisionConflictError,
 )
+from ai_dlc.application.initiatives.models import InitiativeStatus
 from ai_dlc.application.planning.models import Identifier
 from ai_dlc.domain.identity import (
     AdminPermission,
@@ -79,6 +80,23 @@ class OnboardInitiative(ProfileChange):
 
 class ActivateConfiguration(ProfileChange):
     expected_revision: int = Field(ge=1, strict=True)
+
+
+class DeleteInitiative(InitiativeRef):
+    expected_revision: int = Field(ge=1, strict=True)
+    confirmation: Identifier
+
+
+class ManagedInitiative(ContractModel):
+    initiative_id: str
+    name: str
+    description: str | None = None
+    status: str
+    revision: int
+
+
+class ManagedInitiatives(ContractModel):
+    items: tuple[ManagedInitiative, ...]
 
 
 class Finding(ContractModel):
@@ -188,7 +206,7 @@ class _Change:
     """One administrative change, tying its audit events together."""
 
     principal: Principal
-    initiative_id: str
+    initiative_id: str | None
     initiative_revision: int
     target_type: str
     target_id: str
@@ -368,12 +386,112 @@ class InitiativeAdmin:
             stored = self._memberships.find_membership(membership.principal_id, initiative_id)
         except Exception:
             raise ConsoleError("membership_storage_failed") from None
-        if existing.current_revision != 1 or existing.profile != profile or stored is None:
+        if (
+            existing.status is not InitiativeStatus.ACTIVE
+            or existing.current_revision != 1
+            or existing.profile != profile
+            or stored is None
+        ):
             raise ConsoleError("initiative_exists")
         found = stored.membership
         if not found.enabled or Role.INITIATIVE_ADMIN not in found.roles:
             raise ConsoleError("initiative_exists")
         return True
+
+    # -- platform initiative lifecycle -------------------------------------------------------
+
+    def _require_platform(self, principal: Principal) -> None:
+        if not self._access.is_platform_admin(principal):
+            raise ConsoleError("authorization_failed")
+
+    def _platform_record(self, principal: Principal, initiative_id: str):
+        self._require_platform(principal)
+        try:
+            return self._registry.get(initiative_id)
+        except InitiativeNotFoundError:
+            raise ConsoleError("initiative_not_found") from None
+        except Exception:
+            raise ConsoleError("configuration_storage_failed") from None
+
+    def platform_list(self, request, principal: Principal) -> ManagedInitiatives:
+        self._require_platform(principal)
+        try:
+            records = self._registry.list()
+        except Exception:
+            raise ConsoleError("configuration_storage_failed") from None
+        return ManagedInitiatives(
+            items=tuple(
+                ManagedInitiative(
+                    initiative_id=record.id,
+                    name=record.profile.initiative.name,
+                    description=record.profile.initiative.description,
+                    status=record.status.value,
+                    revision=record.current_revision,
+                )
+                for record in records
+            )
+        )
+
+    def _configuration(self, record, *, audit_recorded=None) -> ConfigurationView:
+        return ConfigurationView(
+            initiative_id=record.id,
+            status=record.status.value,
+            revision=record.current_revision,
+            profile=record.profile.model_dump(mode="json"),
+            audit_recorded=audit_recorded,
+        )
+
+    def platform_get(self, request: InitiativeRef, principal: Principal) -> ConfigurationView:
+        return self._configuration(self._platform_record(principal, request.initiative_id))
+
+    def _platform_change(self, principal: Principal, record) -> _Change:
+        # Global administration is audited in the platform trail; the caller need not be a member.
+        return _Change(
+            principal, None, record.current_revision, "initiative", record.id, uuid4().hex
+        )
+
+    def platform_validate(self, request: ProfileChange, principal: Principal) -> ValidationResult:
+        current = self._platform_record(principal, request.initiative_id)
+        if current.status is not InitiativeStatus.ACTIVE:
+            raise ConsoleError("initiative_disabled")
+        return self._validate(request, current.current_revision)
+
+    def platform_activate(
+        self, request: ActivateConfiguration, principal: Principal
+    ) -> ConfigurationView:
+        current = self._platform_record(principal, request.initiative_id)
+        if current.status is not InitiativeStatus.ACTIVE:
+            raise ConsoleError("initiative_disabled")
+        return self._activate(request, current, self._platform_change(principal, current))
+
+    def platform_delete(self, request: DeleteInitiative, principal: Principal) -> ConfigurationView:
+        """Logical deletion disables all new initiative access and retains the audit trail."""
+        current = self._platform_record(principal, request.initiative_id)
+        if request.confirmation != request.initiative_id:
+            raise ConsoleError("invalid_confirmation")
+        if current.current_revision != request.expected_revision:
+            raise ConsoleError("stale_revision")
+        if current.status is InitiativeStatus.DISABLED:
+            return self._configuration(current)
+        change = self._platform_change(principal, current)
+        details = {"revision": current.current_revision, "status": "disabled"}
+        self._intend(change, "initiative.deletion_requested", details)
+        failed = "initiative.deletion_failed"
+        published = True
+        try:
+            disabled = self._registry.disable(
+                current.id, expected_revision=request.expected_revision
+            )
+        except InitiativeEventDeliveryError as error:
+            disabled, published = error.committed, False
+        except InitiativeRevisionConflictError:
+            self._outcome(change, failed, "failure", details, "stale_revision")
+            raise ConsoleError("stale_revision") from None
+        except Exception:
+            self._outcome(change, failed, "unknown", details, "configuration_storage_failed")
+            raise ConsoleError("configuration_storage_failed") from None
+        recorded = self._outcome(change, "initiative.deleted", "success", details)
+        return self._configuration(disabled, audit_recorded=recorded and published)
 
     # -- configuration ----------------------------------------------------------------------
 
@@ -401,16 +519,14 @@ class InitiativeAdmin:
     def get(self, request: InitiativeRef, principal: Principal) -> ConfigurationView:
         self._require(principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE)
         registered = self._registry.get(request.initiative_id)
-        return ConfigurationView(
-            initiative_id=request.initiative_id,
-            status=registered.status.value,
-            revision=registered.current_revision,
-            profile=registered.profile.model_dump(mode="json"),
-        )
+        return self._configuration(registered)
 
     def validate(self, request: ProfileChange, principal: Principal) -> ValidationResult:
         self._require(principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE)
         current = self._registry.get(request.initiative_id).current_revision
+        return self._validate(request, current)
+
+    def _validate(self, request: ProfileChange, current: int) -> ValidationResult:
         findings, _ = self._findings(request)
         return ValidationResult(
             initiative_id=request.initiative_id,
@@ -470,12 +586,20 @@ class InitiativeAdmin:
             principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE
         )
         current = self._registry.get(request.initiative_id)
+        return self._activate(
+            request, current, self._change(principal, trusted, "initiative", request.initiative_id)
+        )
+
+    def _activate(
+        self, request: ActivateConfiguration, current, change: _Change
+    ) -> ConfigurationView:
+        if current.status is not InitiativeStatus.ACTIVE:
+            raise ConsoleError("initiative_disabled")
         if current.current_revision != request.expected_revision:
             raise ConsoleError("stale_revision")
         findings, profile = self._findings(request)
         if profile is None or any(f.severity == ValidationSeverity.ERROR.value for f in findings):
             raise ConsoleError("validation_failed")
-        change = self._change(principal, trusted, "initiative", request.initiative_id)
         expected = request.expected_revision
         planned = {"from_revision": expected, "to_revision": expected + 1}
         self._intend(change, "initiative.configuration_activation_requested", planned)
@@ -483,7 +607,7 @@ class InitiativeAdmin:
         published = True
         try:
             updated = self._registry.update(
-                request.initiative_id, profile, expected_revision=expected
+                request.initiative_id, profile, expected_revision=expected, require_active=True
             )
         except InitiativeEventDeliveryError as error:
             updated, published = error.committed, False
@@ -502,13 +626,7 @@ class InitiativeAdmin:
                 "to_revision": updated.current_revision,
             },
         )
-        return ConfigurationView(
-            initiative_id=request.initiative_id,
-            status=updated.status.value,
-            revision=updated.current_revision,
-            profile=updated.profile.model_dump(mode="json"),
-            audit_recorded=recorded and published,
-        )
+        return self._configuration(updated, audit_recorded=recorded and published)
 
     def revisions(self, request: InitiativeRef, principal: Principal) -> RevisionList:
         self._require(principal, request.initiative_id, AdminPermission.INITIATIVE_POLICY_MANAGE)

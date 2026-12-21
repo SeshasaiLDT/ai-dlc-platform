@@ -132,3 +132,20 @@ Remaining dependencies for a deployment: a durable `MembershipAdminRepository` (
 one exists), a rollback operation if the UI should offer one, per-revision profile content in
 `initiative.revisions`, a planner that produces multi-step plans from free text, and a diff
 artifact on approvals.
+
+### Global initiative lifecycle
+
+Platform administrators can operate independently of initiative membership through
+`initiative.admin.list`, `initiative.admin.get`, `initiative.admin.validate`,
+`initiative.admin.activate` and `initiative.admin.delete`. The list includes active and
+disabled registrations. Creation still uses the transactional `initiative.onboard` operation.
+The original initiative-scoped configuration and membership operations retain their existing
+authorization requirements. Global profile reads and validated, revision-conditional edits
+are limited to platform administrators. Global changes are recorded in the platform audit trail.
+
+Deletion requires the current configuration revision and `confirmation` equal to the initiative
+ID. It conditionally transitions the registration to `disabled`, removing it from members'
+initiative lists and preventing new initiative-scoped access. Existing data, immutable
+configuration revisions, membership records, IDs and audit records are retained; an ID cannot
+be reused through onboarding. Deletion does not cancel already-running remote work or purge
+external resources. Physical erasure requires a separate reviewed data-retention process.
