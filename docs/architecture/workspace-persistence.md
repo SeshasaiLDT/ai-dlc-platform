@@ -11,7 +11,7 @@ this path imports or reaches the pgvector knowledge store.
 
 | Operation | Service method | Who |
 | --- | --- | --- |
-| `workspace.create` | `create` | member with at least one capability grant |
+| `workspace.create` | `create` | member with a capability grant or initiative policy management permission |
 | `workspace.list` | `list` (`scope` `mine` or `initiative`, `status`) | member |
 | `workspace.open` | `open` → workspace + first page of tasks and sessions | owner, or member if shared |
 | `workspace.update` | `update` (name, description, visibility) | owner |

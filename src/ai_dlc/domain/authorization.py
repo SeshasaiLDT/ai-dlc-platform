@@ -138,6 +138,14 @@ class ResolvedAuthorizationContext:
     configured_scopes: LogicalScopes = field(default_factory=LogicalScopes)
     allowed_scopes: LogicalScopes = field(default_factory=LogicalScopes)
 
+    @property
+    def can_create_workspace(self) -> bool:
+        """Members who can run work or manage team policy may organize workspaces."""
+        return (
+            bool(self.capabilities)
+            or AdminPermission.INITIATIVE_POLICY_MANAGE in self.admin_permissions
+        )
+
     def __post_init__(self) -> None:
         if not isinstance(self.principal, Principal) or not isinstance(
             self.membership, InitiativeMembership

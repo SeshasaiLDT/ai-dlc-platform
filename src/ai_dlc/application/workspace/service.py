@@ -213,8 +213,7 @@ class WorkspaceService:
     def create(self, request: CreateWorkspace, principal: Principal) -> Workspace:
         request = CreateWorkspace.model_validate(request.model_dump())
         trusted = self.trusted(principal, request.initiative_id)
-        # A workspace hosts tasks: a member with no capability grant has nothing to run in it.
-        if not trusted.resolution.authorization.capabilities:
+        if not trusted.resolution.authorization.can_create_workspace:
             raise WorkspaceError("authorization_failed")
         now = self._now()
         workspace = Workspace(
